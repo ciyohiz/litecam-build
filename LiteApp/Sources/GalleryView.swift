@@ -351,6 +351,7 @@ struct VideoTimelineView: View {
     @State private var zoomBase: CGFloat = 0.35
     @State private var centerTick = 0
     @State private var dayGen = 0
+    @State private var showBig = false
     /// 切日期后短暂忽略时间轴回报，避免上一段（旧日期）的惯性/松手回调把中线拉回去
     @State private var reportLockUntil = Date.distantPast
 
@@ -392,11 +393,14 @@ struct VideoTimelineView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            VideoPlayer(player: player)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .background(Color.black)
-                .cornerRadius(8)
-                .padding(.horizontal, 10)
+            ZStack {
+                Color.black
+                if !showBig { VideoPlayer(player: player) }
+            }
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .cornerRadius(8)
+            .clipped()
+            .padding(.horizontal, 10)
 
             dayChips
             timeline
@@ -417,6 +421,143 @@ struct VideoTimelineView: View {
             ExportSheet(files: dayFiles, host: device.host, dayKey: dayKey)
                 .environmentObject(device)
         }
+        .fullScreenCover(isPresented: $showBig) {
+            bigPlayer
+        }
+    }
+
+    // MARK: - 放大画面（横屏：画面 3/5，时间轴 2/5）
+
+    private var bigPlayer: some View {
+        GeometryReader { geo in
+            let h = geo.size.height
+            VStack(spacing: 0) {
+                ZStack {
+                    Color.black
+                    VideoPlayer(player: player)
+                }
+                .frame(width: geo.size.width, height: h * 0.6)
+                .clipped()
+                .overlay(alignment: .topLeading) {
+                    Text(clockText(focusSec))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.45))
+                        .cornerRadius(6)
+                        .padding(.leading, 16)
+                        .padding(.top, 10)
+                }
+                .overlay(alignment: .topTrailing) {
+                    Button {
+                        showBig = false
+                    } label: {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(8)
+                            .background(Color.black.opacity(0.45))
+                            .clipShape(Circle())
+                    }
+                    .padding(.trailing, 16)
+                    .padding(.top, 10)
+                }
+
+                VStack(spacing: 4) {
+                    bigTimeline(height: max(84, h * 0.4 - 44))
+                    bigControls
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(uiColor: .secondarySystemBackground))
+            }
+        }
+        .background(Color.black)
+        .ignoresSafeArea()
+        .statusBarHidden(true)
+        .onAppear {
+            Orientation.request(.landscapeRight)
+        }
+        .onDisappear {
+            player.pause()
+            playing = false
+            centerTime = playhead
+            centerTick += 1
+            Orientation.request(.portrait)
+        }
+    }
+
+    private func bigTimeline(height: CGFloat) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                TimelineRuler(segments: segments,
+                              contentWidth: contentWidth,
+                              pxPerSec: pxPerSec,
+                              padX: geo.size.width / 2,
+                              revision: "big|\(dayKey)|\(dayGen)|\(Int(pxPerSec * 1000))|\(dayFiles.count)",
+                              focus: focusSec,
+                              follow: playing,
+                              centerTick: centerTick,
+                              onScrub: { t in
+                                  guard Date() >= reportLockUntil else { return }
+                                  centerTime = t
+                              },
+                              onSettle: { t in
+                                  guard Date() >= reportLockUntil else { return }
+                                  centerTime = t
+                                  play(at: t)
+                              },
+                              onTap: { t in
+                                  guard Date() >= reportLockUntil else { return }
+                                  centerTime = t
+                                  play(at: t)
+                                  centerTick += 1
+                              },
+                              onBeginDrag: {
+                                  if playing {
+                                      player.pause()
+                                      playing = false
+                                      centerTime = playhead
+                                  }
+                              })
+                .frame(height: height)
+
+                centerLine(line: max(40, height - 50))
+            }
+        }
+        .frame(height: height)
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onChanged { v in pxPerSec = min(maxZoom, max(minZoom, zoomBase * v)) }
+                .onEnded { _ in zoomBase = pxPerSec }
+        )
+    }
+
+    private var bigControls: some View {
+        HStack(spacing: 16) {
+            Button {
+                togglePlay()
+            } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 34, height: 28)
+            }
+            .buttonStyle(.bordered)
+
+            Text(clockText(focusSec))
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(.secondary)
+
+            Spacer()
+
+            Button {
+                showBig = false
+            } label: {
+                Text("退出放大").font(.footnote)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
     }
 
     private var dayChips: some View {
@@ -489,7 +630,7 @@ struct VideoTimelineView: View {
                               })
                 .frame(height: 112)
 
-                centerLine
+                centerLine(line: 62)
             }
         }
         .frame(height: 112)
@@ -500,7 +641,7 @@ struct VideoTimelineView: View {
         )
     }
 
-    private var centerLine: some View {
+    private func centerLine(line: CGFloat) -> some View {
         VStack(spacing: 0) {
             Text(clockText(focusSec))
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -510,7 +651,7 @@ struct VideoTimelineView: View {
                 .cornerRadius(4)
             Rectangle()
                 .fill(Color.accentColor)
-                .frame(width: 2, height: 62)
+                .frame(width: 2, height: line)
         }
         .frame(width: 70)
         .allowsHitTesting(false)
@@ -519,14 +660,7 @@ struct VideoTimelineView: View {
     private var controls: some View {
         HStack(spacing: 14) {
             Button {
-                if playing {
-                    player.pause()
-                    playing = false
-                    centerTime = playhead
-                } else {
-                    play(at: centerTime)
-                    centerTick += 1
-                }
+                togglePlay()
             } label: {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
                     .font(.system(size: 16, weight: .semibold))
@@ -541,18 +675,10 @@ struct VideoTimelineView: View {
             Spacer()
 
             Button {
-                zoomBase = max(minZoom, pxPerSec / 1.6)
-                pxPerSec = zoomBase
+                showBig = true
             } label: {
-                Image(systemName: "minus.magnifyingglass").font(.system(size: 13))
-            }
-            .buttonStyle(.bordered)
-
-            Button {
-                zoomBase = min(maxZoom, pxPerSec * 1.6)
-                pxPerSec = zoomBase
-            } label: {
-                Image(systemName: "plus.magnifyingglass").font(.system(size: 13))
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 13))
             }
             .buttonStyle(.bordered)
 
@@ -606,6 +732,17 @@ struct VideoTimelineView: View {
     private func fileContaining(_ sec: Double) -> RecFile? {
         dayFiles.first { sec >= $0.secondsOfDay && sec < $0.endSecondsOfDay }
             ?? dayFiles.last { $0.secondsOfDay <= sec }
+    }
+
+    private func togglePlay() {
+        if playing {
+            player.pause()
+            playing = false
+            centerTime = playhead
+        } else {
+            play(at: centerTime)
+            centerTick += 1
+        }
     }
 
     private func play(at sec: Double) {
