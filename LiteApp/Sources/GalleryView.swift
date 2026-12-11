@@ -430,47 +430,13 @@ struct VideoTimelineView: View {
 
     private var bigPlayer: some View {
         GeometryReader { geo in
-            let h = geo.size.height
-            VStack(spacing: 0) {
-                ZStack {
-                    Color.black
-                    VideoPlayer(player: player)
-                }
-                .frame(width: geo.size.width, height: h * 0.6)
-                .clipped()
-                .overlay(alignment: .topLeading) {
-                    Text(clockText(focusSec))
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.45))
-                        .cornerRadius(6)
-                        .padding(.leading, 16)
-                        .padding(.top, 10)
-                }
-                .overlay(alignment: .topTrailing) {
-                    Button {
-                        showBig = false
-                    } label: {
-                        Image(systemName: "arrow.down.right.and.arrow.up.left")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(8)
-                            .background(Color.black.opacity(0.45))
-                            .clipShape(Circle())
-                    }
-                    .padding(.trailing, 16)
-                    .padding(.top, 10)
-                }
-
-                VStack(spacing: 4) {
-                    bigTimeline(height: max(84, h * 0.4 - 44))
-                    bigControls
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(uiColor: .secondarySystemBackground))
-            }
+            // 系统转向成功时 geo 是横的；方向锁打开时系统不给转，就把内容自己转 90°
+            let land = geo.size.width > geo.size.height
+            let size = land ? geo.size : CGSize(width: geo.size.height, height: geo.size.width)
+            landscapeBody(size: size)
+                .frame(width: size.width, height: size.height)
+                .rotationEffect(.degrees(land ? 0 : 90))
+                .frame(width: geo.size.width, height: geo.size.height)
         }
         .background(Color.black)
         .ignoresSafeArea()
@@ -484,6 +450,65 @@ struct VideoTimelineView: View {
             centerTime = playhead
             centerTick += 1
             Orientation.request(.portrait)
+        }
+    }
+
+    /// 横屏版式：左边画面 3/5，右边时间轴 2/5
+    private func landscapeBody(size: CGSize) -> some View {
+        HStack(spacing: 0) {
+            ZStack {
+                Color.black
+                VideoPlayer(player: player)
+            }
+            .frame(width: size.width * 0.6, height: size.height)
+            .clipped()
+            .overlay(alignment: .topLeading) {
+                Text(clockText(focusSec))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.45))
+                    .cornerRadius(6)
+                    .padding(.leading, 14)
+                    .padding(.top, 10)
+            }
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    showBig = false
+                } label: {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(8)
+                        .background(Color.black.opacity(0.45))
+                        .clipShape(Circle())
+                }
+                .padding(.trailing, 14)
+                .padding(.top, 10)
+            }
+
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(dayLabel(dayKey))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text("双指缩放")
+                        .font(.caption2)
+                        .foregroundColor(.secondary.opacity(0.6))
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+
+                bigTimeline(height: max(90, size.height * 0.5))
+
+                bigControls
+
+                Spacer(minLength: 0)
+            }
+            .frame(width: size.width * 0.4, height: size.height)
+            .background(Color(uiColor: .secondarySystemBackground))
         }
     }
 
