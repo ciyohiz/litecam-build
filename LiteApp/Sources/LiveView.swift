@@ -17,17 +17,25 @@ struct LiveView: View {
                 Color.black.ignoresSafeArea()
                 videoCanvas
                     .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture { exitFullscreen() }
                 VStack {
                     Spacer()
-                    Text("轻点画面退出全屏")
-                        .font(.caption2)
-                        .foregroundColor(.white.opacity(0.5))
-                        .padding(.bottom, 14)
+                    HStack {
+                        Spacer()
+                        Button {
+                            exitFullscreen()
+                        } label: {
+                            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 46, height: 46)
+                                .background(Color.black.opacity(0.45))
+                                .clipShape(Circle())
+                        }
+                        .padding(.trailing, rotated ? 24 : 18)
+                        .padding(.bottom, 18)
+                    }
                 }
                 .ignoresSafeArea()
-                .allowsHitTesting(false)
             } else {
                 normal
             }
