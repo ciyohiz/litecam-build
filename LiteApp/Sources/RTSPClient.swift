@@ -34,6 +34,7 @@ final class RTSPClient: NSObject, ObservableObject {
     private var udpConn: NWConnection?
     private var clientPort: UInt16 = 0
     private var currentPath = ""
+    private var attemptToken = 0
 
     // 参数集
     private var paramSets: [Int: Data] = [:]
@@ -76,19 +77,27 @@ final class RTSPClient: NSObject, ObservableObject {
         note("本机 IP \(ip)")
         let dc = DeviceClient(host: host, connectKey: "", signEnabled: false)
         Task {
+            var ok = false
             for sign in [false, true] {
                 guard self.runningFlag else { return }
                 do {
                     let r = try await dc.requestReply("client.cgi",
                                                       [("operation", "register"), ("ip", ip)],
-                                                      sign: sign, timeout: 5)
+                                                      sign: sign, timeout: 4)
                     self.note("client.cgi register → \(r.status) \(DeviceClient.brief(r.json, limit: 80))")
+                    ok = true
+                    break
                 } catch {
                     self.note("client.cgi register 失败 \(error.localizedDescription)")
                 }
             }
+            guard self.runningFlag else { return }
+            guard ok else {
+                self.fail("连不上 \(self.host) 的 CGI，手机是否已连上记录仪热点？")
+                return
+            }
             self.buildAttempts()
-            if self.runningFlag { done() }
+            done()
         }
     }
 
@@ -133,6 +142,8 @@ final class RTSPClient: NSObject, ObservableObject {
         }
         let a = attemptList[attemptIndex]
         attemptIndex += 1
+        attemptToken += 1
+        let token = attemptToken
         currentPath = a.path
         DispatchQueue.main.async { self.activePath = a.path }
         setStatus("连接 \(a.path) [\(a.udp ? "UDP" : "TCP")]")
@@ -142,23 +153,25 @@ final class RTSPClient: NSObject, ObservableObject {
         conn = nil
         rx.removeAll()
         sessionID = ""
+        pending = nil
         closeUDP()
 
         let c = NWConnection(host: NWEndpoint.Host(host), port: 554, using: .tcp)
         conn = c
         c.stateUpdateHandler = { [weak self] st in
-            guard let self, self.runningFlag else { return }
+            guard let self, self.runningFlag, self.attemptToken == token else { return }
             switch st {
             case .ready:
                 self.options { [weak self] in
-                    guard let self, self.runningFlag else { return }
+                    guard let self, self.runningFlag, self.attemptToken == token else { return }
                     self.describe(path: a.path) { [weak self] code, sdp in
-                        guard let self, self.runningFlag else { return }
+                        guard let self, self.runningFlag, self.attemptToken == token else { return }
                         guard code == 200, !sdp.isEmpty, self.parseSDP(sdp) else {
-                            self.note("\(a.path) → \(code)")
+                            self.note("DESCRIBE \(a.path) → \(code)")
                             self.nextAttempt()
                             return
                         }
+                        self.note("DESCRIBE \(a.path) 200，SDP \(sdp.count) 字节")
                         self.setup(udp: a.udp)
                     }
                 }
@@ -172,7 +185,7 @@ final class RTSPClient: NSObject, ObservableObject {
             }
         }
         c.start(queue: queue)
-        receiveLoop()
+        receiveLoop(token: token)
     }
 
     /// OPTIONS 探一下服务器实现，日志里能看 Server/Public
@@ -190,6 +203,7 @@ final class RTSPClient: NSObject, ObservableObject {
         runningFlag = false
         running = false
         playing = false
+        attemptToken += 1
         pending = nil
         rx.removeAll()
         closeUDP()
@@ -238,13 +252,22 @@ final class RTSPClient: NSObject, ObservableObject {
 
     private func request(_ head: String, _ done: @escaping (Int, String) -> Void) {
         cseq += 1
-        let body = head + "CSeq: \(cseq)\r\nUser-Agent: Lavf58.76.100\r\n\r\n"
-        pending = (cseq, done)
+        let seq = cseq
+        let body = head + "CSeq: \(seq)\r\nUser-Agent: Lavf58.76.100\r\n\r\n"
+        pending = (seq, done)
         guard let d = body.data(using: .utf8), let c = conn else {
             done(-1, "")
             return
         }
         c.send(content: d, completion: .contentProcessed { _ in })
+        let token = attemptToken
+        queue.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.attemptToken == token,
+                  let p = self.pending, p.0 == seq else { return }
+            self.pending = nil
+            self.note("CSeq \(seq) 超时")
+            done(-2, "")
+        }
     }
 
     private func setup(udp: Bool) {
@@ -473,10 +496,10 @@ final class RTSPClient: NSObject, ObservableObject {
 
     // MARK: - 接收
 
-    private func receiveLoop() {
-        guard runningFlag, let c = conn else { return }
+    private func receiveLoop(token: Int) {
+        guard runningFlag, attemptToken == token, let c = conn else { return }
         c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, error in
-            guard let self, self.runningFlag else { return }
+            guard let self, self.runningFlag, self.attemptToken == token else { return }
             if let d = data, !d.isEmpty {
                 self.rx.append(d)
                 self.drain()
@@ -498,7 +521,7 @@ final class RTSPClient: NSObject, ObservableObject {
                 }
                 return
             }
-            self.receiveLoop()
+            self.receiveLoop(token: token)
         }
     }
 
