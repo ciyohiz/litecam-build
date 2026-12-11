@@ -423,15 +423,34 @@ struct VideoTimelineView: View {
         model.videos.filter { $0.dayKey == dayKey }.sorted { $0.secondsOfDay < $1.secondsOfDay }
     }
 
+    /// 连续录像（前后两段间隔 ≤ 5 秒）合并成一条，只有真正的时间空档才断开
     private var segments: [TimelineSeg] {
         var out: [TimelineSeg] = []
         var x: CGFloat = 12
-        for f in dayFiles {
-            let w = max(3, CGFloat(f.durationSec) * pxPerSec)
-            out.append(TimelineSeg(x: x, w: w, start: f.secondsOfDay,
-                                   dur: f.durationSec, label: clockText(f.secondsOfDay)))
+        var curStart: Double = 0
+        var curEnd: Double = 0
+        var has = false
+
+        func flush() {
+            guard has else { return }
+            let dur = max(0.5, curEnd - curStart)
+            let w = max(3, CGFloat(dur) * pxPerSec)
+            out.append(TimelineSeg(x: x, w: w, start: curStart, dur: dur,
+                                   label: clockText(curStart)))
             x += w + gap
         }
+
+        for f in dayFiles {
+            if has, f.secondsOfDay - curEnd <= 5 {
+                curEnd = max(curEnd, f.endSecondsOfDay)
+            } else {
+                flush()
+                curStart = f.secondsOfDay
+                curEnd = f.endSecondsOfDay
+                has = true
+            }
+        }
+        flush()
         return out
     }
 
