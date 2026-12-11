@@ -13,6 +13,9 @@ struct ExportSheet: View {
 
     @State private var fromSec: Double
     @State private var toSec: Double
+    @State private var fromText: String = ""
+    @State private var toText: String = ""
+    @State private var editError: String?
     @State private var busy = false
     @State private var progress: Double = 0
     @State private var stage = ""
@@ -26,8 +29,12 @@ struct ExportSheet: View {
         self.dayKey = dayKey
         let first = files.first?.secondsOfDay ?? 0
         let last = files.map { $0.endSecondsOfDay }.max() ?? 3600
-        _fromSec = State(initialValue: first)
-        _toSec = State(initialValue: max(last, first + 10))
+        let a = first
+        let b = max(last, first + 10)
+        _fromSec = State(initialValue: a)
+        _toSec = State(initialValue: b)
+        _fromText = State(initialValue: ExportSheet.clockText(a))
+        _toText = State(initialValue: ExportSheet.clockText(b))
     }
 
     /// 需要下载的文件与在文件内的裁剪区间
@@ -55,26 +62,35 @@ struct ExportSheet: View {
             Form {
                 Section {
                     LabeledContent("日期", value: dayKey)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("起").font(.footnote)
-                            Spacer()
-                            Text(clock(fromSec)).font(.system(.footnote, design: .monospaced))
-                        }
-                        Slider(value: $fromSec, in: 0...86399, step: 1)
+                    HStack {
+                        Text("起始")
+                        Spacer()
+                        TextField("HH:mm:ss", text: $fromText)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.numbersAndPunctuation)
+                            .font(.system(.body, design: .monospaced))
+                            .frame(width: 130)
+                            .onChange(of: fromText) { t in applyFrom(t) }
+                            .onSubmit { fromText = ExportSheet.clockText(fromSec) }
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("止").font(.footnote)
-                            Spacer()
-                            Text(clock(toSec)).font(.system(.footnote, design: .monospaced))
-                        }
-                        Slider(value: $toSec, in: 0...86400, step: 1)
+                    HStack {
+                        Text("截止")
+                        Spacer()
+                        TextField("HH:mm:ss", text: $toText)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.numbersAndPunctuation)
+                            .font(.system(.body, design: .monospaced))
+                            .frame(width: 130)
+                            .onChange(of: toText) { t in applyTo(t) }
+                            .onSubmit { toText = ExportSheet.clockText(toSec) }
+                    }
+                    if let editError {
+                        Text(editError).font(.footnote).foregroundColor(.red)
                     }
                 } header: {
                     Text("时间范围（精确到秒）")
                 } footer: {
-                    Text("只导出这段时间；跨多个录像文件时自动拼接成一段，范围外的内容不会被导出。")
+                    Text("直接输入时间，如 12:05:30，也可只写 120530 或 12:05；只导出这段时间，跨多个录像文件时自动拼接成一段。")
                 }
 
                 Section {
@@ -108,7 +124,7 @@ struct ExportSheet: View {
                             Spacer()
                         }
                     }
-                    .disabled(busy || clips.isEmpty)
+                    .disabled(busy || clips.isEmpty || editError != nil)
                 }
             }
             .navigationTitle("导出视频")
@@ -123,6 +139,63 @@ struct ExportSheet: View {
     private func clock(_ sec: Double) -> String {
         let s = Int(sec)
         return String(format: "%02d:%02d:%02d", (s / 3600) % 24, (s % 3600) / 60, s % 60)
+    }
+
+    // MARK: - 时间输入
+
+    static func clockText(_ sec: Double) -> String {
+        let s = max(0, Int(sec.rounded()))
+        return String(format: "%02d:%02d:%02d", (s / 3600) % 24, (s % 3600) / 60, s % 60)
+    }
+
+    /// 支持 12:05:30 / 12:05 / 120530 / 1205 / 12
+    private func parseTime(_ raw: String) -> Double? {
+        let t = raw.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return nil }
+        let parts = t.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        var total: Int?
+
+        if parts.count >= 2 {
+            guard let h = Int(parts[0]), let m = Int(parts[1]) else { return nil }
+            let sec = parts.count >= 3 ? Int(parts[2]) : 0
+            guard let s = sec else { return nil }
+            total = h * 3600 + m * 60 + s
+        } else {
+            let d = t.filter { $0.isNumber }
+            switch d.count {
+            case 6:
+                total = Int(d.prefix(2))! * 3600 + Int(d.dropFirst(2).prefix(2))! * 60 + Int(d.suffix(2))!
+            case 4:
+                total = Int(d.prefix(2))! * 3600 + Int(d.suffix(2))! * 60
+            case 3:
+                total = Int(d.prefix(1))! * 3600 + Int(d.dropFirst(1).prefix(1))! * 60 + Int(d.suffix(1))!
+            case 1, 2:
+                total = Int(d)! * 3600
+            default:
+                total = nil
+            }
+        }
+
+        guard let v = total, v >= 0, v <= 86399 else { return nil }
+        return Double(v)
+    }
+
+    private func applyFrom(_ t: String) {
+        guard let v = parseTime(t) else {
+            editError = "起始时间格式不对，用 HH:mm:ss（如 12:05:30）"
+            return
+        }
+        fromSec = v
+        editError = v >= toSec ? "起始时间必须早于截止时间" : nil
+    }
+
+    private func applyTo(_ t: String) {
+        guard let v = parseTime(t) else {
+            editError = "截止时间格式不对，用 HH:mm:ss（如 12:05:40）"
+            return
+        }
+        toSec = v
+        editError = fromSec >= v ? "截止时间必须晚于起始时间" : nil
     }
 
     private func durationText(_ sec: Double) -> String {
