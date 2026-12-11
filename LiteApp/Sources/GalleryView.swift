@@ -137,12 +137,200 @@ struct VideoArea: View {
     }
 }
 
-// MARK: - 时间轴（播放头固定居中，拖时间轴定位）
+// MARK: - 时间轴数据
 
-struct TimelineOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+struct TimelineSeg {
+    let x: CGFloat
+    let w: CGFloat
+    let start: Double
+    let dur: Double
+    let label: String
+    var end: Double { start + dur }
 }
+
+// MARK: - UIKit 时间轴（UIScrollView 承载，播放头固定居中）
+
+final class TimelineCoordinator: NSObject, UIScrollViewDelegate {
+    var segs: [TimelineSeg] = []
+    var pxPerSec: CGFloat = 0.35
+    var padX: CGFloat = 0
+    var revision = ""
+    var lastWidth: CGFloat = 0
+    var centerTick = -1
+    var isScrubbing = false
+    var suppressUntil = Date.distantPast
+    var lastReported: Double = -1
+    var lastReportAt = Date.distantPast
+
+    var onScrub: ((Double) -> Void)?
+    var onSettle: ((Double) -> Void)?
+    var onTap: ((Double) -> Void)?
+    var onBeginDrag: (() -> Void)?
+
+    weak var scroll: UIScrollView?
+
+    func time(atContentX cx: CGFloat) -> Double {
+        let x = cx - padX
+        for s in segs where x >= s.x && x <= s.x + s.w {
+            return min(s.start + Double((x - s.x) / pxPerSec), s.end)
+        }
+        if let s = segs.last(where: { $0.x + $0.w < x }) { return s.end }
+        if let s = segs.first(where: { $0.x > x }) { return s.start }
+        return 0
+    }
+
+    func contentX(for t: Double) -> CGFloat {
+        if let s = segs.first(where: { t >= $0.start && t < $0.end }) {
+            return s.x + CGFloat(t - s.start) * pxPerSec
+        }
+        if let s = segs.last(where: { $0.start <= t }) { return s.x + s.w }
+        return segs.first?.x ?? 0
+    }
+
+    var centerTime: Double {
+        guard let sv = scroll else { return 0 }
+        return time(atContentX: sv.contentOffset.x + sv.bounds.width / 2)
+    }
+
+    func center(on t: Double, animated: Bool) {
+        guard let sv = scroll, sv.bounds.width > 0 else { return }
+        let x = padX + contentX(for: t) - sv.bounds.width / 2
+        let maxX = max(0, sv.contentSize.width - sv.bounds.width)
+        sv.setContentOffset(CGPoint(x: min(max(0, x), maxX), y: 0), animated: animated)
+    }
+
+    func scrollViewWillBeginDragging(_ sv: UIScrollView) {
+        isScrubbing = true
+        onBeginDrag?()
+    }
+
+    func scrollViewDidScroll(_ sv: UIScrollView) {
+        if Date() < suppressUntil { return }
+        let t = time(atContentX: sv.contentOffset.x + sv.bounds.width / 2)
+        let now = Date()
+        if abs(t - lastReported) > 0.2, now.timeIntervalSince(lastReportAt) > 0.04 {
+            lastReported = t
+            lastReportAt = now
+            onScrub?(t)
+        }
+    }
+
+    func scrollViewDidEndDragging(_ sv: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate {
+            isScrubbing = false
+            settle()
+        }
+    }
+
+    func scrollViewDidEndDecelerating(_ sv: UIScrollView) {
+        isScrubbing = false
+        if Date() >= suppressUntil { settle() }
+    }
+
+    private func settle() {
+        guard let sv = scroll else { return }
+        onSettle?(time(atContentX: sv.contentOffset.x + sv.bounds.width / 2))
+    }
+
+    @objc func handleTap(_ g: UITapGestureRecognizer) {
+        guard let sv = scroll else { return }
+        let p = g.location(in: sv)
+        let t = time(atContentX: p.x + sv.contentOffset.x)
+        onTap?(t)
+    }
+}
+
+struct TimelineRuler: UIViewRepresentable {
+    let segments: [TimelineSeg]
+    let contentWidth: CGFloat
+    let pxPerSec: CGFloat
+    let padX: CGFloat
+    let revision: String
+    let focus: Double
+    let follow: Bool
+    let centerTick: Int
+
+    var onScrub: (Double) -> Void
+    var onSettle: (Double) -> Void
+    var onTap: (Double) -> Void
+    var onBeginDrag: () -> Void
+
+    func makeCoordinator() -> TimelineCoordinator { TimelineCoordinator() }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let sv = UIScrollView()
+        sv.showsHorizontalScrollIndicator = false
+        sv.showsVerticalScrollIndicator = false
+        sv.alwaysBounceHorizontal = true
+        sv.alwaysBounceVertical = false
+        sv.contentInsetAdjustmentBehavior = .never
+        sv.decelerationRate = .normal
+        sv.backgroundColor = .clear
+        context.coordinator.scroll = sv
+        let tap = UITapGestureRecognizer(target: context.coordinator,
+                                         action: #selector(TimelineCoordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        sv.addGestureRecognizer(tap)
+        return sv
+    }
+
+    func updateUIView(_ sv: UIScrollView, context: Context) {
+        let c = context.coordinator
+        c.onScrub = onScrub
+        c.onSettle = onSettle
+        c.onTap = onTap
+        c.onBeginDrag = onBeginDrag
+        c.pxPerSec = pxPerSec
+        c.padX = padX
+        c.segs = segments
+
+        let widthChanged = abs(c.lastWidth - sv.bounds.width) > 0.5
+        if c.revision != revision || widthChanged {
+            c.revision = revision
+            c.lastWidth = sv.bounds.width
+            rebuild(sv)
+            c.suppressUntil = Date().addingTimeInterval(0.35)
+            c.center(on: focus, animated: false)
+            c.centerTick = centerTick
+            return
+        }
+
+        if c.centerTick != centerTick {
+            c.centerTick = centerTick
+            c.suppressUntil = Date().addingTimeInterval(0.35)
+            c.center(on: focus, animated: false)
+            return
+        }
+
+        if follow, !c.isScrubbing, abs(c.centerTime - focus) > 0.3 {
+            c.suppressUntil = Date().addingTimeInterval(0.3)
+            c.center(on: focus, animated: false)
+        }
+    }
+
+    private func rebuild(_ sv: UIScrollView) {
+        sv.subviews.forEach { if !($0 is UIImageView) { $0.removeFromSuperview() } }
+        for s in segments {
+            let bar = UIView(frame: CGRect(x: padX + s.x, y: 46,
+                                           width: max(2, s.w), height: 26))
+            bar.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.85)
+            bar.layer.cornerRadius = 3
+            sv.addSubview(bar)
+
+            if s.w > 44 {
+                let label = UILabel(frame: CGRect(x: padX + s.x, y: 24, width: s.w, height: 14))
+                label.text = s.label
+                label.font = UIFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+                label.textColor = .secondaryLabel
+                label.numberOfLines = 1
+                sv.addSubview(label)
+            }
+        }
+        sv.contentSize = CGSize(width: padX * 2 + contentWidth, height: max(112, sv.bounds.height))
+    }
+}
+
+// MARK: - 时间轴视图
 
 struct VideoTimelineView: View {
     @EnvironmentObject var device: DeviceModel
@@ -159,19 +347,11 @@ struct VideoTimelineView: View {
 
     @State private var pxPerSec: CGFloat = 0.35
     @State private var zoomBase: CGFloat = 0.35
-    @State private var autoScrollAt = Date.distantPast
-    @State private var seekTask: Task<Void, Never>?
+    @State private var centerTick = 0
 
     private let gap: CGFloat = 8
     private let minZoom: CGFloat = 0.04
     private let maxZoom: CGFloat = 12
-
-    private struct Seg: Identifiable {
-        let id: String
-        let file: RecFile
-        let x: CGFloat
-        let w: CGFloat
-    }
 
     private var days: [String] {
         var seen = Set<String>()
@@ -187,72 +367,50 @@ struct VideoTimelineView: View {
         model.videos.filter { $0.dayKey == dayKey }.sorted { $0.secondsOfDay < $1.secondsOfDay }
     }
 
-    /// 每段按时长画，段间固定 8pt：没有录像的时段被压掉
-    private var segs: [Seg] {
-        var out: [Seg] = []
+    private var segments: [TimelineSeg] {
+        var out: [TimelineSeg] = []
         var x: CGFloat = 12
         for f in dayFiles {
             let w = max(3, CGFloat(f.durationSec) * pxPerSec)
-            out.append(Seg(id: f.name, file: f, x: x, w: w))
+            out.append(TimelineSeg(x: x, w: w, start: f.secondsOfDay,
+                                   dur: f.durationSec, label: clockText(f.secondsOfDay)))
             x += w + gap
         }
         return out
     }
 
-    private var totalWidth: CGFloat {
-        max(360, (segs.last.map { $0.x + $0.w } ?? 0) + 20)
+    private var contentWidth: CGFloat {
+        max(120, (segments.last.map { $0.x + $0.w } ?? 0) + 20)
     }
 
     private var focusSec: Double { playing ? playhead : centerTime }
 
-    private func xFor(_ sec: Double) -> CGFloat {
-        if let s = segs.first(where: { sec >= $0.file.secondsOfDay && sec < $0.file.endSecondsOfDay }) {
-            return s.x + CGFloat(sec - s.file.secondsOfDay) * pxPerSec
-        }
-        if let s = segs.last(where: { $0.file.secondsOfDay <= sec }) {
-            return s.x + s.w
-        }
-        return segs.first?.x ?? 12
-    }
-
     var body: some View {
-        ScrollViewReader { proxy in
-            VStack(spacing: 8) {
-                VideoPlayer(player: player)
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    .background(Color.black)
-                    .cornerRadius(8)
-                    .padding(.horizontal, 10)
+        VStack(spacing: 8) {
+            VideoPlayer(player: player)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .background(Color.black)
+                .cornerRadius(8)
+                .padding(.horizontal, 10)
 
-                dayChips
-                timeline(proxy)
-                controls(proxy)
+            dayChips
+            timeline
+            controls
 
-                Text("拖时间轴把想看的时刻对到中线，松手就从那里播；双指可缩放")
-                    .font(.caption2)
-                    .foregroundColor(.secondary.opacity(0.7))
+            Text("拖时间轴把想看的时刻对到中线，松手就从那里播；双指可缩放")
+                .font(.caption2)
+                .foregroundColor(.secondary.opacity(0.7))
 
-                Spacer(minLength: 0)
-            }
-            .onAppear { bootstrap(proxy) }
-            .onDisappear {
-                player.pause()
-                seekTask?.cancel()
-                if let o = observer { player.removeTimeObserver(o); observer = nil }
-            }
-            .onChange(of: playhead) { _ in
-                guard playing else { return }
-                autoScrollAt = Date()
-                proxy.scrollTo("cursor", anchor: .center)
-            }
-            .onChange(of: pxPerSec) { _ in
-                autoScrollAt = Date()
-                proxy.scrollTo("cursor", anchor: .center)
-            }
-            .sheet(isPresented: $showExport) {
-                ExportSheet(files: dayFiles, host: device.host, dayKey: dayKey)
-                    .environmentObject(device)
-            }
+            Spacer(minLength: 0)
+        }
+        .onAppear { bootstrap() }
+        .onDisappear {
+            player.pause()
+            if let o = observer { player.removeTimeObserver(o); observer = nil }
+        }
+        .sheet(isPresented: $showExport) {
+            ExportSheet(files: dayFiles, host: device.host, dayKey: dayKey)
+                .environmentObject(device)
         }
     }
 
@@ -267,6 +425,7 @@ struct VideoTimelineView: View {
                         playing = false
                         centerTime = t
                         playhead = t
+                        centerTick += 1
                     } label: {
                         Text(dayLabel(d))
                             .font(.footnote)
@@ -282,54 +441,37 @@ struct VideoTimelineView: View {
         }
     }
 
-    private func timeline(_ proxy: ScrollViewProxy) -> some View {
+    private var timeline: some View {
         GeometryReader { geo in
             ZStack {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    ZStack(alignment: .topLeading) {
-                        ForEach(segs) { s in
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color.green.opacity(0.85))
-                                .frame(width: s.w, height: 26)
-                                .offset(x: s.x, y: 46)
-                                .onTapGesture {
-                                    seekAndCenter(s.file.secondsOfDay, proxy: proxy)
-                                }
-
-                            if s.w > 44 {
-                                Text(clockText(s.file.secondsOfDay))
-                                    .font(.system(size: 9))
-                                    .foregroundColor(.secondary)
-                                    .offset(x: s.x, y: 26)
-                            }
-                        }
-
-                        // 中线锚点：跟着焦点时间跑，scrollTo 用它把时刻对到中间
-                        Rectangle()
-                            .fill(Color.clear)
-                            .frame(width: 2, height: 100)
-                            .offset(x: xFor(focusSec) - 1, y: 4)
-                            .id("cursor")
-                    }
-                    .frame(width: totalWidth, height: 108, alignment: .topLeading)
-                    .background(GeometryReader { g in
-                        Color.clear.preference(key: TimelineOffsetKey.self,
-                                               value: g.frame(in: .named("tlSpace")).minX)
-                    })
-                }
-                .coordinateSpace(name: "tlSpace")
-                .onPreferenceChange(TimelineOffsetKey.self) { minX in
-                    handleScroll(minX: minX, width: geo.size.width)
-                }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 6).onChanged { _ in
-                        if playing {
-                            player.pause()
-                            playing = false
-                            centerTime = playhead
-                        }
-                    }
-                )
+                TimelineRuler(segments: segments,
+                              contentWidth: contentWidth,
+                              pxPerSec: pxPerSec,
+                              padX: geo.size.width / 2,
+                              revision: "\(dayKey)|\(Int(pxPerSec * 1000))|\(dayFiles.count)",
+                              focus: focusSec,
+                              follow: playing,
+                              centerTick: centerTick,
+                              onScrub: { t in
+                                  centerTime = t
+                              },
+                              onSettle: { t in
+                                  centerTime = t
+                                  play(at: t)
+                              },
+                              onTap: { t in
+                                  centerTime = t
+                                  play(at: t)
+                                  centerTick += 1
+                              },
+                              onBeginDrag: {
+                                  if playing {
+                                      player.pause()
+                                      playing = false
+                                      centerTime = playhead
+                                  }
+                              })
+                .frame(height: 112)
 
                 centerLine
             }
@@ -358,7 +500,7 @@ struct VideoTimelineView: View {
         .allowsHitTesting(false)
     }
 
-    private func controls(_ proxy: ScrollViewProxy) -> some View {
+    private var controls: some View {
         HStack(spacing: 14) {
             Button {
                 if playing {
@@ -367,6 +509,7 @@ struct VideoTimelineView: View {
                     centerTime = playhead
                 } else {
                     play(at: centerTime)
+                    centerTick += 1
                 }
             } label: {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
@@ -408,44 +551,6 @@ struct VideoTimelineView: View {
         .padding(.horizontal, 14)
     }
 
-    // MARK: - 滚动 / 时间映射
-
-    private func handleScroll(minX: CGFloat, width: CGFloat) {
-        guard width > 0 else { return }
-        if Date().timeIntervalSince(autoScrollAt) < 0.6 { return }   // 自己滚出来的，不算用户拖
-        let t = timeAt(x: -minX + width / 2)
-        if abs(t - centerTime) > 0.1 { centerTime = t }
-        schedulePlay(t)
-    }
-
-    private func timeAt(x: CGFloat) -> Double {
-        for s in segs where x >= s.x && x <= s.x + s.w {
-            let t = s.file.secondsOfDay + Double((x - s.x) / pxPerSec)
-            return min(t, s.file.endSecondsOfDay)
-        }
-        if let s = segs.last(where: { $0.x + $0.w < x }) { return s.file.endSecondsOfDay }
-        if let s = segs.first(where: { $0.x > x }) { return s.file.secondsOfDay }
-        return centerTime
-    }
-
-    private func schedulePlay(_ t: Double) {
-        seekTask?.cancel()
-        guard !playing else { return }
-        seekTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            if Task.isCancelled { return }
-            if !self.playing { self.play(at: t) }
-        }
-    }
-
-    private func seekAndCenter(_ sec: Double, proxy: ScrollViewProxy) {
-        play(at: sec)
-        autoScrollAt = Date()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            proxy.scrollTo("cursor", anchor: .center)
-        }
-    }
-
     private func clockText(_ sec: Double) -> String {
         let s = Int(sec)
         return String(format: "%02d:%02d:%02d", (s / 3600) % 24, (s % 3600) / 60, s % 60)
@@ -463,12 +568,13 @@ struct VideoTimelineView: View {
 
     // MARK: - 播放
 
-    private func bootstrap(_ proxy: ScrollViewProxy) {
+    private func bootstrap() {
         guard observer == nil else { return }
         if dayKey.isEmpty { dayKey = days.first ?? "" }
         let t = dayFiles.first?.secondsOfDay ?? 12 * 3600
         if centerTime == 0 { centerTime = t }
         if playhead == 0 { playhead = t }
+        centerTick += 1
         observer = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
             queue: .main
@@ -478,10 +584,6 @@ struct VideoTimelineView: View {
             if f.durationSec > 0, time.seconds >= f.durationSec - 0.3 {
                 advance(from: f)
             }
-        }
-        autoScrollAt = Date()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            proxy.scrollTo("cursor", anchor: .center)
         }
     }
 
