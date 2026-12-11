@@ -19,7 +19,7 @@ final class RTSPClient: NSObject, ObservableObject {
     private var conn: NWConnection?
     private var rx = Data()
     private var cseq = 0
-    private var pending: (Int, (Int, String) -> Void)?
+    private var pending: (Int, (Int, String, String) -> Void)?
     private var baseURL = ""
     private var sessionID = ""
     private var isH265 = false
@@ -35,6 +35,7 @@ final class RTSPClient: NSObject, ObservableObject {
     private var clientPort: UInt16 = 0
     private var currentPath = ""
     private var attemptToken = 0
+    private var outcomes: [String] = []
 
     // 参数集
     private var paramSets: [Int: Data] = [:]
@@ -58,6 +59,7 @@ final class RTSPClient: NSObject, ObservableObject {
     func start(host: String) {
         stop()
         log.removeAll()
+        outcomes.removeAll()
         errorText = nil
         running = true
         runningFlag = true
@@ -168,6 +170,7 @@ final class RTSPClient: NSObject, ObservableObject {
                         guard let self, self.runningFlag, self.attemptToken == token else { return }
                         guard code == 200, !sdp.isEmpty, self.parseSDP(sdp) else {
                             self.note("DESCRIBE \(a.path) → \(code)")
+                            self.outcomes.append("\(a.path) DESCRIBE \(code)")
                             self.nextAttempt()
                             return
                         }
@@ -190,7 +193,7 @@ final class RTSPClient: NSObject, ObservableObject {
 
     /// OPTIONS 探一下服务器实现，日志里能看 Server/Public
     private func options(_ done: @escaping () -> Void) {
-        request("OPTIONS rtsp://\(host):554 RTSP/1.0\r\n") { [weak self] code, head in
+        request("OPTIONS rtsp://\(host):554 RTSP/1.0\r\n") { [weak self] code, head, _ in
             guard let self, self.runningFlag else { return }
             let server = self.headerValue(head, "server") ?? "-"
             let pub = self.headerValue(head, "public") ?? "-"
@@ -238,6 +241,7 @@ final class RTSPClient: NSObject, ObservableObject {
             self.status = s
             self.running = false
         }
+        note("汇总：" + outcomes.suffix(8).joined(separator: " | "))
         note(s)
         runningFlag = false
         conn?.cancel()
@@ -247,16 +251,16 @@ final class RTSPClient: NSObject, ObservableObject {
 
     private func describe(path: String, done: @escaping (Int, String) -> Void) {
         baseURL = "rtsp://\(host):554\(path)"
-        request("DESCRIBE \(baseURL) RTSP/1.0\r\nAccept: application/sdp\r\n", done)
+        request("DESCRIBE \(baseURL) RTSP/1.0\r\nAccept: application/sdp\r\n") { code, _, body in done(code, body) }
     }
 
-    private func request(_ head: String, _ done: @escaping (Int, String) -> Void) {
+    private func request(_ head: String, _ done: @escaping (Int, String, String) -> Void) {
         cseq += 1
         let seq = cseq
         let body = head + "CSeq: \(seq)\r\nUser-Agent: Lavf58.76.100\r\n\r\n"
         pending = (seq, done)
         guard let d = body.data(using: .utf8), let c = conn else {
-            done(-1, "")
+            done(-1, "", "")
             return
         }
         c.send(content: d, completion: .contentProcessed { _ in })
@@ -266,7 +270,7 @@ final class RTSPClient: NSObject, ObservableObject {
                   let p = self.pending, p.0 == seq else { return }
             self.pending = nil
             self.note("CSeq \(seq) 超时")
-            done(-2, "")
+            done(-2, "", "")
         }
     }
 
@@ -285,16 +289,22 @@ final class RTSPClient: NSObject, ObservableObject {
         }
 
         request("SETUP \(trackURL) RTSP/1.0\r\nTransport: \(transport)\r\n",
-                { [weak self] code, head in
+                { [weak self] code, head, _ in
             guard let self, self.runningFlag else { return }
             let firstLine = head.components(separatedBy: "\r\n").first ?? ""
             self.note("SETUP → \(code) \(firstLine)")
             guard code == 200 else {
+                self.outcomes.append("\(self.currentPath) SETUP \(code)")
                 self.nextAttempt()
                 return
             }
             if let s = self.headerValue(head, "session") {
                 self.sessionID = s.split(separator: ";").first.map { String($0) } ?? s
+            }
+            if self.sessionID.isEmpty {
+                self.outcomes.append("\(self.currentPath) SETUP 无 Session 头")
+                self.nextAttempt()
+                return
             }
             if udp, let t = self.headerValue(head, "transport"),
                let r = t.range(of: "server_port=") {
@@ -361,9 +371,10 @@ final class RTSPClient: NSObject, ObservableObject {
         note("PLAY session=\(sessionID)")
         let playURL = exactTrackURL(path: currentPath)
         request("PLAY \(playURL) RTSP/1.0\r\nSession: \(sessionID)\r\nRange: npt=0.000-\r\n",
-                { [weak self] code, _ in
+                { [weak self] code, _, _ in
             guard let self, self.runningFlag else { return }
             guard code == 200 else {
+                self.outcomes.append("\(self.currentPath) PLAY \(code)")
                 self.note("PLAY 失败 \(code)")
                 self.nextAttempt()
                 return
@@ -553,7 +564,7 @@ final class RTSPClient: NSObject, ObservableObject {
             let gotCseq = Int(cseqStr.trimmingCharacters(in: .whitespaces)) ?? -1
             if let p = pending, p.0 == gotCseq {
                 pending = nil
-                p.1(code, String(decoding: body, as: UTF8.self))
+                p.1(code, String(decoding: head, as: UTF8.self), String(decoding: body, as: UTF8.self))
             }
         }
     }
