@@ -161,7 +161,7 @@ struct LiveView: View {
         case 1:
             return "抓拍模式每秒向记录仪要一张实拍照片，画面不快但一定能看到当前情况。"
         default:
-            return "RTSP 模式：先用 client.cgi 注册本机 IP，再走 /livestream/12；UDP 优先，失败自动转 TCP 交织。"
+            return "RTSP 模式：client.cgi 注册本机 IP 后走 /livestream/12；推流窗口约 7 秒，App 每 3 秒重新注册续流。"
         }
     }
 

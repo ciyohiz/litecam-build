@@ -36,6 +36,7 @@ final class RTSPClient: NSObject, ObservableObject {
     private var currentPath = ""
     private var attemptToken = 0
     private var outcomes: [String] = []
+    private var myIP = ""
 
     // 参数集
     private var paramSets: [Int: Data] = [:]
@@ -77,6 +78,7 @@ final class RTSPClient: NSObject, ObservableObject {
     /// 未注册时 554 直接 RST，注册后才回 OPTIONS/DESCRIBE。
     private func registerClient(_ done: @escaping () -> Void) {
         let ip = Self.localWiFiAddress() ?? "0.0.0.0"
+        myIP = ip
         note("本机 IP \(ip)")
         let dc = DeviceClient(host: host, connectKey: "", signEnabled: false)
         Task {
@@ -387,36 +389,66 @@ final class RTSPClient: NSObject, ObservableObject {
                 self.running = true
             }
             self.note("播放中")
-            self.startKeepAlive(token: self.attemptToken)
-            // 实测 rtsp_demo 会话很短，不喂保活会被掐；这里同时盯住 RTP 是否还在来
+            // 实测结论：这台机器的推流窗口是「register 后约 7 秒」，到点就整条 RTSP 服务停摆，
+            // 只有重新 client.cgi register 才能续上（每 4 秒 rein 一次实测可无限续流）。
+            self.startHeartbeat(token: self.attemptToken)
             self.watchStall(token: self.attemptToken)
         })
     }
 
-    /// 每 3 秒发一次 OPTIONS 保活（rtsp_demo 的 Public 里没有 GET_PARAMETER）
-    private func startKeepAlive(token: Int) {
+    /// 每 3 秒重新 register 一次，续住推流窗口
+    private func startHeartbeat(token: Int) {
         queue.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self, self.runningFlag, self.attemptToken == token, self.playing else { return }
-            if let c = self.conn {
-                let msg = "OPTIONS rtsp://\(self.host):554 RTSP/1.0\r\nCSeq: 9001\r\n"
-                    + "Session: \(self.sessionID)\r\nUser-Agent: Lavf58.76.100\r\n\r\n"
-                c.send(content: Data(msg.utf8), completion: .contentProcessed { _ in })
+            let ip = self.myIP.isEmpty ? "0.0.0.0" : self.myIP
+            let host = self.host
+            let dc = DeviceClient(host: host, connectKey: "", signEnabled: false)
+            Task {
+                do {
+                    _ = try await dc.requestReply("client.cgi",
+                                                  [("operation", "register"), ("ip", ip)],
+                                                  sign: false, timeout: 3)
+                } catch {
+                    self.note("续流 register 失败 \(error.localizedDescription)")
+                }
             }
-            self.startKeepAlive(token: token)
+            self.startHeartbeat(token: token)
         }
     }
 
     private func watchStall(token: Int) {
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+        queue.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, self.runningFlag, self.attemptToken == token, self.playing else { return }
-            if Date().timeIntervalSince(self.lastRTPAt) > 6 {
-                self.note("6 秒没有 RTP，重新握手")
-                self.playing = false
-                self.attemptIndex = max(0, self.attemptIndex - 1)
-                self.nextAttempt()
+            if Date().timeIntervalSince(self.lastRTPAt) > 10 {
+                self.note("10 秒没有 RTP，拆旧会话重新握手")
+                self.hardRestart(token: token)
                 return
             }
             self.watchStall(token: token)
+        }
+    }
+
+    /// 停流后必须先把旧连接拆干净：设备只服务一条会话，旧 socket 不关掉，新连接一个字节都不回。
+    private func hardRestart(token: Int) {
+        playing = false
+        if let c = conn, !sessionID.isEmpty {
+            let msg = "TEARDOWN rtsp://\(host):554\(currentPath) RTSP/1.0\r\nCSeq: 9500\r\n"
+                + "Session: \(sessionID)\r\n\r\n"
+            c.send(content: Data(msg.utf8), completion: .contentProcessed { _ in })
+        }
+        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, self.runningFlag, self.attemptToken == token else { return }
+            self.closeUDP()
+            self.conn?.cancel()
+            self.conn = nil
+            self.sessionID = ""
+            self.rx.removeAll()
+            self.pending = nil
+            self.attemptIndex = max(0, self.attemptIndex - 1)
+            self.queue.asyncAfter(deadline: .now() + 0.5) {
+                guard self.runningFlag, self.attemptToken == token else { return }
+                self.nextAttempt()
+            }
         }
     }
 
