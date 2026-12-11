@@ -1,0 +1,84 @@
+name: Build LiteCam
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'LiteApp/**'
+      - '.github/workflows/build-lite.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        working-directory: LiteApp
+        run: |
+          xcodegen generate
+          ls -la
+
+      - name: Build
+        working-directory: LiteApp
+        run: |
+          set -uo pipefail
+          xcodebuild \
+            -project LiteCam.xcodeproj \
+            -scheme LiteCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build > build.log 2>&1 || true
+          grep -E ": error:|BUILD (SUCCEEDED|FAILED)" build.log | head -40 || true
+          if ! grep -q "BUILD SUCCEEDED" build.log; then
+            echo "编译失败"; exit 1
+          fi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: LiteApp/build.log
+          if-no-files-found: ignore
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="LiteApp/build/Build/Products/Release-iphoneos/LiteCam.app"
+          test -d "$APP"
+          rm -rf Payload build-ipa
+          mkdir -p Payload build-ipa
+          cp -R "$APP" Payload/
+          chmod -R 755 Payload/LiteCam.app
+          IPA="LiteCam-v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/LiteCam.app/Info.plist)-build$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Payload/LiteCam.app/Info.plist).ipa"
+          /usr/bin/zip -qry "build-ipa/${IPA}" Payload
+          /usr/bin/unzip -l "build-ipa/${IPA}" | head -6
+          /usr/bin/unzip -l "build-ipa/${IPA}" | grep -q "Payload/LiteCam.app/Info.plist" \
+            || { echo "IPA 结构不对"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/LiteCam.app/Info.plist
+          ls -lh "build-ipa/${IPA}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: litecam-ipa
+          path: build-ipa/*.ipa
+          if-no-files-found: error
