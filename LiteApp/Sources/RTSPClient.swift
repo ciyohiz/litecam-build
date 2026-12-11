@@ -27,14 +27,13 @@ final class RTSPClient: NSObject, ObservableObject {
 
     // 多组合探测：路径 × 带不带 track × 传输方式
     private var host = ""
-    private var attemptList: [(path: String, useTrack: Bool, udp: Bool)] = []
+    private var attemptList: [(path: String, udp: Bool)] = []
     private var attemptIndex = 0
     private var playing = false
     private var udpListener: NWListener?
     private var udpConn: NWConnection?
     private var clientPort: UInt16 = 0
     private var currentPath = ""
-    private var currentUseTrack = true
 
     // 参数集
     private var paramSets: [Int: Data] = [:]
@@ -64,38 +63,66 @@ final class RTSPClient: NSObject, ObservableObject {
         playing = false
         self.host = host
         layer.videoGravity = .resizeAspect
-        attemptList = Self.pathOrder.flatMap { p in
-            [(path: p, useTrack: true, udp: true),
-             (path: p, useTrack: true, udp: false),
-             (path: p, useTrack: false, udp: true),
-             (path: p, useTrack: false, udp: false)]
-        }
+        attemptList = []
         attemptIndex = 0
-        note("开始探测 \(host):554（共 \(attemptList.count) 组）")
-        // 先做一遍 HTTP 侧授权：不少 70mai 固件要先拿到推流授权才肯开 RTSP 会话
-        preAuthorize { [weak self] in self?.nextAttempt() }
+        note("开始 \(host):554")
+        registerClient { [weak self] in self?.nextAttempt() }
     }
 
-    /// 取流前的 HTTP 前置：设备属性 → 相册访问 → 推流授权
-    private func preAuthorize(_ done: @escaping () -> Void) {
-        let dc = DeviceClient(host: host, connectKey: "", signEnabled: true)
-        let steps: [(String, [(String, String)])] = [
-            ("getdeviceattr.cgi", []),
-            ("setaccessalbum.cgi", [("enable", "1")]),
-            ("getstreamlicensed.cgi", [("getstream", "1"), ("voice_talkback", "0")])
-        ]
+    /// 设备热点里的 RTSP 服务必须先认到客户端 IP（官方 App 也这么干）：
+    /// 未注册时 554 直接 RST，注册后才回 OPTIONS/DESCRIBE。
+    private func registerClient(_ done: @escaping () -> Void) {
+        let ip = Self.localWiFiAddress() ?? "0.0.0.0"
+        note("本机 IP \(ip)")
+        let dc = DeviceClient(host: host, connectKey: "", signEnabled: false)
         Task {
-            for (cgi, params) in steps {
-                if !self.runningFlag { return }
+            for sign in [false, true] {
+                guard self.runningFlag else { return }
                 do {
-                    let r = try await dc.requestReply(cgi, params, sign: true, timeout: 6)
-                    self.note("\(cgi) → \(r.status) \(DeviceClient.brief(r.json, limit: 120))")
+                    let r = try await dc.requestReply("client.cgi",
+                                                      [("operation", "register"), ("ip", ip)],
+                                                      sign: sign, timeout: 5)
+                    self.note("client.cgi register → \(r.status) \(DeviceClient.brief(r.json, limit: 80))")
                 } catch {
-                    self.note("\(cgi) → 失败 \(error.localizedDescription)")
+                    self.note("client.cgi register 失败 \(error.localizedDescription)")
                 }
             }
+            self.buildAttempts()
             if self.runningFlag { done() }
         }
+    }
+
+    /// 先 DESCRIBE 拿到真实 track 地址，再按「UDP → TCP」各试一次。
+    private func buildAttempts() {
+        attemptList = Self.pathOrder.flatMap { p in
+            [(path: p, udp: true), (path: p, udp: false)]
+        }
+        attemptIndex = 0
+    }
+
+    private static func localWiFiAddress() -> String? {
+        var address: String?
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var ptr = first
+        while true {
+            let flags = Int32(ptr.pointee.ifa_flags)
+            let addr = ptr.pointee.ifa_addr
+            if let addr, (flags & IFF_UP) == IFF_UP, addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: ptr.pointee.ifa_name)
+                if name == "en0" {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                                   &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        address = String(cString: hostname)
+                    }
+                }
+            }
+            guard let next = ptr.pointee.ifa_next else { break }
+            ptr = next
+        }
+        return address
     }
 
     private func nextAttempt() {
@@ -107,10 +134,9 @@ final class RTSPClient: NSObject, ObservableObject {
         let a = attemptList[attemptIndex]
         attemptIndex += 1
         currentPath = a.path
-        currentUseTrack = a.useTrack
         DispatchQueue.main.async { self.activePath = a.path }
-        setStatus("连接 \(a.path)")
-        note("尝试 \(a.path)\(a.useTrack ? " + track" : " 不带 track") [\(a.udp ? "UDP" : "TCP")]")
+        setStatus("连接 \(a.path) [\(a.udp ? "UDP" : "TCP")]")
+        note("尝试 \(a.path) [\(a.udp ? "UDP" : "TCP")]")
 
         conn?.cancel()
         conn = nil
@@ -222,7 +248,7 @@ final class RTSPClient: NSObject, ObservableObject {
     }
 
     private func setup(udp: Bool) {
-        let trackURL = normalizedTrackURL(path: currentPath, useTrack: currentUseTrack)
+        let trackURL = exactTrackURL(path: currentPath)
         setStatus("SETUP \(udp ? "UDP" : "TCP")")
         note("SETUP \(trackURL) [\(udp ? "UDP" : "TCP")]")
 
@@ -256,31 +282,14 @@ final class RTSPClient: NSObject, ObservableObject {
         })
     }
 
-    /// SDP 的 a=control 常见形如 `//track1`：必须拼回路径（`/livestream/12/track1`），
-    /// 拼成 `/track1` 会被固件当不存在，`/livestream/12//track1` 则直接 RST。
-    private func normalizedTrackURL(path: String, useTrack: Bool) -> String {
-        let control = trackControl
-        if control.lowercased().hasPrefix("rtsp://") {
-            return collapseSlashes(control)
-        }
-        var c = control
-        while c.hasPrefix("/") { c.removeFirst() }
-        if !useTrack || c.isEmpty {
-            return "rtsp://\(host):554\(path)"
-        }
-        if c.hasPrefix(path.dropFirst()) {          // control 已含整条路径
-            return collapseSlashes("rtsp://\(host):554/\(c)")
-        }
-        return collapseSlashes("rtsp://\(host):554\(path)/\(c)")
-    }
-
-    private func collapseSlashes(_ s: String) -> String {
-        guard s.hasPrefix("rtsp://") else { return s }
-        var rest = String(s.dropFirst("rtsp://".count))
-        while rest.contains("//") {
-            rest = rest.replacingOccurrences(of: "//", with: "/")
-        }
-        return "rtsp://" + rest
+    /// 实测（DR1400_A01 fw2.2.94）：SETUP 必须**原样**用 SDP 里的 a=control，
+    /// 包含那个双斜杠 `.../livestream/12//track1`；改成单斜杠会回 461 Unsupported Transport。
+    private func exactTrackURL(path: String) -> String {
+        let control = trackControl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if control.lowercased().hasPrefix("rtsp://") { return control }
+        if control.isEmpty { return "rtsp://\(host):554\(path)" }
+        if control.hasPrefix("/") { return "rtsp://\(host):554" + control }
+        return "rtsp://\(host):554\(path)/" + control
     }
 
     // MARK: - UDP RTP 接收
@@ -327,7 +336,8 @@ final class RTSPClient: NSObject, ObservableObject {
     private func play() {
         setStatus("PLAY")
         note("PLAY session=\(sessionID)")
-        request("PLAY \(baseURL) RTSP/1.0\r\nSession: \(sessionID)\r\nRange: npt=0.000-\r\n",
+        let playURL = exactTrackURL(path: currentPath)
+        request("PLAY \(playURL) RTSP/1.0\r\nSession: \(sessionID)\r\nRange: npt=0.000-\r\n",
                 { [weak self] code, _ in
             guard let self, self.runningFlag else { return }
             guard code == 200 else {
