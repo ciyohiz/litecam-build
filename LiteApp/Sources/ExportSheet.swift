@@ -13,9 +13,7 @@ struct ExportSheet: View {
 
     @State private var fromSec: Double
     @State private var toSec: Double
-    @State private var fromText: String = ""
-    @State private var toText: String = ""
-    @State private var editError: String?
+    @State private var editing: TimeField?
     @State private var busy = false
     @State private var progress: Double = 0
     @State private var stage = ""
@@ -25,19 +23,23 @@ struct ExportSheet: View {
     @State private var showShare = false
     @State private var errorText: String?
 
+    enum TimeField: String, Identifiable {
+        case from, to
+        var id: String { rawValue }
+        var title: String { self == .from ? "起始时间" : "截止时间" }
+    }
+
     init(files: [RecFile], host: String, dayKey: String) {
         self.files = files
         self.host = host
         self.dayKey = dayKey
         let first = files.first?.secondsOfDay ?? 0
         let last = files.map { $0.endSecondsOfDay }.max() ?? 3600
-        let a = first
-        let b = max(last, first + 10)
-        _fromSec = State(initialValue: a)
-        _toSec = State(initialValue: b)
-        _fromText = State(initialValue: ExportSheet.clockText(a))
-        _toText = State(initialValue: ExportSheet.clockText(b))
+        _fromSec = State(initialValue: first)
+        _toSec = State(initialValue: max(last, first + 10))
     }
+
+    private var rangeValid: Bool { toSec > fromSec + 1 }
 
     /// 需要读取的文件与在文件内的裁剪区间
     private var clips: [(file: RecFile, offset: Double, duration: Double)] {
@@ -65,35 +67,17 @@ struct ExportSheet: View {
             Form {
                 Section {
                     LabeledContent("日期", value: dayKey)
-                    HStack {
-                        Text("起始")
-                        Spacer()
-                        TextField("HH:mm:ss", text: $fromText)
-                            .multilineTextAlignment(.trailing)
-                            .keyboardType(.numbersAndPunctuation)
-                            .font(.system(.body, design: .monospaced))
-                            .frame(width: 130)
-                            .onChange(of: fromText) { t in applyFrom(t) }
-                            .onSubmit { fromText = ExportSheet.clockText(fromSec) }
-                    }
-                    HStack {
-                        Text("截止")
-                        Spacer()
-                        TextField("HH:mm:ss", text: $toText)
-                            .multilineTextAlignment(.trailing)
-                            .keyboardType(.numbersAndPunctuation)
-                            .font(.system(.body, design: .monospaced))
-                            .frame(width: 130)
-                            .onChange(of: toText) { t in applyTo(t) }
-                            .onSubmit { toText = ExportSheet.clockText(toSec) }
-                    }
-                    if let editError {
-                        Text(editError).font(.footnote).foregroundColor(.red)
+                    timeRow("起始", sec: fromSec) { editing = .from }
+                    timeRow("截止", sec: toSec) { editing = .to }
+                    if !rangeValid {
+                        Text("截止时间必须晚于起始时间，按下「起始/截止」重新挑一下")
+                            .font(.footnote)
+                            .foregroundColor(.red)
                     }
                 } header: {
                     Text("时间范围（精确到秒）")
                 } footer: {
-                    Text("直接输入时间，如 12:05:30，也可只写 120530 或 12:05。")
+                    Text("点「起始」或「截止」像调闹钟一样滚动选择时/分/秒。")
                 }
 
                 Section {
@@ -138,7 +122,7 @@ struct ExportSheet: View {
                             Spacer()
                         }
                     }
-                    .disabled(busy || clips.isEmpty || editError != nil)
+                    .disabled(busy || clips.isEmpty || !rangeValid)
                 }
             }
             .navigationTitle("导出视频")
@@ -147,10 +131,31 @@ struct ExportSheet: View {
             .sheet(isPresented: $showShare) {
                 ShareSheet(items: shareItems)
             }
+            .sheet(item: $editing) { field in
+                TimeWheelSheet(title: field.title,
+                               seconds: field == .from ? $fromSec : $toSec)
+            }
             .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { t in
                 now = t
             }
         }
+    }
+
+    private func timeRow(_ label: String, sec: Double, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(label).foregroundColor(.primary)
+                Spacer()
+                Text(clock(sec))
+                    .font(.system(.body, design: .monospaced))
+                    .foregroundColor(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.secondary.opacity(0.6))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var elapsedText: String {
@@ -161,63 +166,6 @@ struct ExportSheet: View {
     private func clock(_ sec: Double) -> String {
         let s = Int(sec)
         return String(format: "%02d:%02d:%02d", (s / 3600) % 24, (s % 3600) / 60, s % 60)
-    }
-
-    // MARK: - 时间输入
-
-    static func clockText(_ sec: Double) -> String {
-        let s = max(0, Int(sec.rounded()))
-        return String(format: "%02d:%02d:%02d", (s / 3600) % 24, (s % 3600) / 60, s % 60)
-    }
-
-    /// 支持 12:05:30 / 12:05 / 120530 / 1205 / 12
-    private func parseTime(_ raw: String) -> Double? {
-        let t = raw.trimmingCharacters(in: .whitespaces)
-        guard !t.isEmpty else { return nil }
-        let parts = t.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        var total: Int?
-
-        if parts.count >= 2 {
-            guard let h = Int(parts[0]), let m = Int(parts[1]) else { return nil }
-            let sec = parts.count >= 3 ? Int(parts[2]) : 0
-            guard let s = sec else { return nil }
-            total = h * 3600 + m * 60 + s
-        } else {
-            let d = t.filter { $0.isNumber }
-            switch d.count {
-            case 6:
-                total = Int(d.prefix(2))! * 3600 + Int(d.dropFirst(2).prefix(2))! * 60 + Int(d.suffix(2))!
-            case 4:
-                total = Int(d.prefix(2))! * 3600 + Int(d.suffix(2))! * 60
-            case 3:
-                total = Int(d.prefix(1))! * 3600 + Int(d.dropFirst(1).prefix(1))! * 60 + Int(d.suffix(1))!
-            case 1, 2:
-                total = Int(d)! * 3600
-            default:
-                total = nil
-            }
-        }
-
-        guard let v = total, v >= 0, v <= 86399 else { return nil }
-        return Double(v)
-    }
-
-    private func applyFrom(_ t: String) {
-        guard let v = parseTime(t) else {
-            editError = "起始时间格式不对，用 HH:mm:ss（如 12:05:30）"
-            return
-        }
-        fromSec = v
-        editError = v >= toSec ? "起始时间必须早于截止时间" : nil
-    }
-
-    private func applyTo(_ t: String) {
-        guard let v = parseTime(t) else {
-            editError = "截止时间格式不对，用 HH:mm:ss（如 12:05:40）"
-            return
-        }
-        toSec = v
-        editError = fromSec >= v ? "截止时间必须晚于起始时间" : nil
     }
 
     private func durationText(_ sec: Double) -> String {
@@ -529,5 +477,75 @@ enum ClipExporter {
         timer.invalidate()
         if ok { progress(1) }
         return ok
+    }
+}
+
+// MARK: - 滚轮选时（像调闹钟）
+
+struct TimeWheelSheet: View {
+    let title: String
+    @Binding var seconds: Double
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var h: Int
+    @State private var m: Int
+    @State private var s: Int
+
+    init(title: String, seconds: Binding<Double>) {
+        self.title = title
+        self._seconds = seconds
+        let total = max(0, min(86399, Int(seconds.wrappedValue.rounded())))
+        _h = State(initialValue: (total / 3600) % 24)
+        _m = State(initialValue: (total % 3600) / 60)
+        _s = State(initialValue: total % 60)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 2) {
+                HStack(spacing: 0) {
+                    wheel($h, 0..<24).frame(width: 76)
+                    unit("时")
+                    wheel($m, 0..<60).frame(width: 76)
+                    unit("分")
+                    wheel($s, 0..<60).frame(width: 76)
+                    unit("秒")
+                }
+                .frame(height: 186)
+
+                Text(String(format: "%02d:%02d:%02d", h, m, s))
+                    .font(.system(.headline, design: .monospaced))
+                    .foregroundColor(.secondary)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 6)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarItems(leading: Button("取消") { dismiss() },
+                                trailing: Button("确定") {
+                seconds = Double(h * 3600 + m * 60 + s)
+                dismiss()
+            })
+        }
+        .presentationDetents([.height(300)])
+    }
+
+    private func unit(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundColor(.secondary)
+            .frame(width: 22)
+    }
+
+    private func wheel(_ binding: Binding<Int>, _ range: Range<Int>) -> some View {
+        Picker("", selection: binding) {
+            ForEach(range, id: \.self) { v in
+                Text(String(format: "%02d", v)).tag(v)
+            }
+        }
+        .pickerStyle(.wheel)
+        .labelsHidden()
+        .clipped()
     }
 }

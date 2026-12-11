@@ -350,6 +350,9 @@ struct VideoTimelineView: View {
     @State private var pxPerSec: CGFloat = 0.35
     @State private var zoomBase: CGFloat = 0.35
     @State private var centerTick = 0
+    @State private var dayGen = 0
+    /// 切日期后短暂忽略时间轴回报，避免上一段（旧日期）的惯性/松手回调把中线拉回去
+    @State private var reportLockUntil = Date.distantPast
 
     private let gap: CGFloat = 8
     private let minZoom: CGFloat = 0.04
@@ -421,12 +424,18 @@ struct VideoTimelineView: View {
             HStack(spacing: 8) {
                 ForEach(days, id: \.self) { d in
                     Button {
-                        dayKey = d
-                        let t = dayFiles.first?.secondsOfDay ?? 12 * 3600
+                        guard d != dayKey else { return }
+                        // 直接用目标日期算，别读还没刷新的 dayFiles
+                        let list = model.videos.filter { $0.dayKey == d }
+                            .sorted { $0.secondsOfDay < $1.secondsOfDay }
+                        let t = list.first?.secondsOfDay ?? 12 * 3600
+                        reportLockUntil = Date().addingTimeInterval(0.8)
                         player.pause()
                         playing = false
+                        dayKey = d
                         centerTime = t
                         playhead = t
+                        dayGen += 1
                         centerTick += 1
                     } label: {
                         Text(dayLabel(d))
@@ -436,7 +445,9 @@ struct VideoTimelineView: View {
                             .background(dayKey == d ? Color.accentColor : Color.secondary.opacity(0.15))
                             .foregroundColor(dayKey == d ? .white : .primary)
                             .clipShape(Capsule())
+                            .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12)
@@ -450,18 +461,21 @@ struct VideoTimelineView: View {
                               contentWidth: contentWidth,
                               pxPerSec: pxPerSec,
                               padX: geo.size.width / 2,
-                              revision: "\(dayKey)|\(Int(pxPerSec * 1000))|\(dayFiles.count)",
+                              revision: "\(dayKey)|\(dayGen)|\(Int(pxPerSec * 1000))|\(dayFiles.count)",
                               focus: focusSec,
                               follow: playing,
                               centerTick: centerTick,
                               onScrub: { t in
+                                  guard Date() >= reportLockUntil else { return }
                                   centerTime = t
                               },
                               onSettle: { t in
+                                  guard Date() >= reportLockUntil else { return }
                                   centerTime = t
                                   play(at: t)
                               },
                               onTap: { t in
+                                  guard Date() >= reportLockUntil else { return }
                                   centerTime = t
                                   play(at: t)
                                   centerTick += 1
