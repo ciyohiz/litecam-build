@@ -137,7 +137,12 @@ struct VideoArea: View {
     }
 }
 
-// MARK: - 时间轴（空白压缩 + 可缩放）
+// MARK: - 时间轴（播放头固定居中，拖时间轴定位）
+
+struct TimelineOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
 
 struct VideoTimelineView: View {
     @EnvironmentObject var device: DeviceModel
@@ -145,7 +150,8 @@ struct VideoTimelineView: View {
 
     @State private var player = AVPlayer()
     @State private var currentFile: RecFile?
-    @State private var playhead: Double = 0        // 当天零点起的秒
+    @State private var playhead: Double = 0        // 当前播放位置（当天零点起的秒）
+    @State private var centerTime: Double = 0      // 中线对准的时间
     @State private var dayKey: String = ""
     @State private var playing = false
     @State private var showExport = false
@@ -153,7 +159,8 @@ struct VideoTimelineView: View {
 
     @State private var pxPerSec: CGFloat = 0.35
     @State private var zoomBase: CGFloat = 0.35
-    @State private var dragBase: CGFloat?
+    @State private var autoScrollAt = Date.distantPast
+    @State private var seekTask: Task<Void, Never>?
 
     private let gap: CGFloat = 8
     private let minZoom: CGFloat = 0.04
@@ -169,11 +176,9 @@ struct VideoTimelineView: View {
     private var days: [String] {
         var seen = Set<String>()
         var out: [String] = []
-        for f in model.videos {
-            if !seen.contains(f.dayKey) {
-                seen.insert(f.dayKey)
-                out.append(f.dayKey)
-            }
+        for f in model.videos where !seen.contains(f.dayKey) {
+            seen.insert(f.dayKey)
+            out.append(f.dayKey)
         }
         return out
     }
@@ -182,7 +187,7 @@ struct VideoTimelineView: View {
         model.videos.filter { $0.dayKey == dayKey }.sorted { $0.secondsOfDay < $1.secondsOfDay }
     }
 
-    /// 每段按时长画，段间只留固定 8pt 空白：没有录像的时段被压掉
+    /// 每段按时长画，段间固定 8pt：没有录像的时段被压掉
     private var segs: [Seg] {
         var out: [Seg] = []
         var x: CGFloat = 12
@@ -198,67 +203,56 @@ struct VideoTimelineView: View {
         max(360, (segs.last.map { $0.x + $0.w } ?? 0) + 20)
     }
 
-    private var playheadX: CGFloat {
-        if let s = segs.first(where: { playhead >= $0.file.secondsOfDay && playhead < $0.file.endSecondsOfDay }) {
-            return s.x + CGFloat(playhead - s.file.secondsOfDay) * pxPerSec
+    private var focusSec: Double { playing ? playhead : centerTime }
+
+    private func xFor(_ sec: Double) -> CGFloat {
+        if let s = segs.first(where: { sec >= $0.file.secondsOfDay && sec < $0.file.endSecondsOfDay }) {
+            return s.x + CGFloat(sec - s.file.secondsOfDay) * pxPerSec
         }
-        if let s = segs.last(where: { $0.file.secondsOfDay <= playhead }) {
+        if let s = segs.last(where: { $0.file.secondsOfDay <= sec }) {
             return s.x + s.w
         }
         return segs.first?.x ?? 12
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            VideoPlayer(player: player)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .background(Color.black)
-                .cornerRadius(8)
-                .padding(.horizontal, 10)
+        ScrollViewReader { proxy in
+            VStack(spacing: 8) {
+                VideoPlayer(player: player)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .background(Color.black)
+                    .cornerRadius(8)
+                    .padding(.horizontal, 10)
 
-            dayChips
-            timeline
+                dayChips
+                timeline(proxy)
+                controls(proxy)
 
-            HStack(spacing: 14) {
-                Button {
-                    if playing { player.pause(); playing = false } else { play(at: playhead) }
-                } label: {
-                    Image(systemName: playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 36, height: 32)
-                }
-                .buttonStyle(.bordered)
+                Text("拖时间轴把想看的时刻对到中线，松手就从那里播；双指可缩放")
+                    .font(.caption2)
+                    .foregroundColor(.secondary.opacity(0.7))
 
-                Text(clockText(playhead))
-                    .font(.system(.footnote, design: .monospaced))
-                    .foregroundColor(.secondary)
-
-                Spacer()
-
-                Button {
-                    showExport = true
-                } label: {
-                    Label("下载视频", systemImage: "square.and.arrow.down")
-                        .font(.footnote)
-                }
-                .buttonStyle(.borderedProminent)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 14)
-
-            Text("双指缩放时间轴 · 拖播放头或点绿条定位 · 空白段已压缩")
-                .font(.caption2)
-                .foregroundColor(.secondary.opacity(0.7))
-
-            Spacer(minLength: 0)
-        }
-        .onAppear { bootstrap() }
-        .onDisappear {
-            player.pause()
-            if let o = observer { player.removeTimeObserver(o); observer = nil }
-        }
-        .sheet(isPresented: $showExport) {
-            ExportSheet(files: dayFiles, host: device.host, dayKey: dayKey)
-                .environmentObject(device)
+            .onAppear { bootstrap(proxy) }
+            .onDisappear {
+                player.pause()
+                seekTask?.cancel()
+                if let o = observer { player.removeTimeObserver(o); observer = nil }
+            }
+            .onChange(of: playhead) { _ in
+                guard playing else { return }
+                autoScrollAt = Date()
+                proxy.scrollTo("cursor", anchor: .center)
+            }
+            .onChange(of: pxPerSec) { _ in
+                autoScrollAt = Date()
+                proxy.scrollTo("cursor", anchor: .center)
+            }
+            .sheet(isPresented: $showExport) {
+                ExportSheet(files: dayFiles, host: device.host, dayKey: dayKey)
+                    .environmentObject(device)
+            }
         }
     }
 
@@ -268,9 +262,11 @@ struct VideoTimelineView: View {
                 ForEach(days, id: \.self) { d in
                     Button {
                         dayKey = d
-                        playhead = dayFiles.first?.secondsOfDay ?? 12 * 3600
-                        playing = false
+                        let t = dayFiles.first?.secondsOfDay ?? 12 * 3600
                         player.pause()
+                        playing = false
+                        centerTime = t
+                        playhead = t
                     } label: {
                         Text(dayLabel(d))
                             .font(.footnote)
@@ -286,82 +282,141 @@ struct VideoTimelineView: View {
         }
     }
 
-    private var timeline: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            ZStack(alignment: .topLeading) {
-                ForEach(segs) { s in
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.green.opacity(0.85))
-                        .frame(width: s.w, height: 26)
-                        .offset(x: s.x, y: 44)
-                        .onTapGesture { play(at: s.file.secondsOfDay) }
+    private func timeline(_ proxy: ScrollViewProxy) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    ZStack(alignment: .topLeading) {
+                        ForEach(segs) { s in
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(Color.green.opacity(0.85))
+                                .frame(width: s.w, height: 26)
+                                .offset(x: s.x, y: 46)
+                                .onTapGesture {
+                                    seekAndCenter(s.file.secondsOfDay, proxy: proxy)
+                                }
 
-                    if s.w > 44 {
-                        Text(clockText(s.file.secondsOfDay))
-                            .font(.system(size: 9))
-                            .foregroundColor(.secondary)
-                            .offset(x: s.x, y: 24)
+                            if s.w > 44 {
+                                Text(clockText(s.file.secondsOfDay))
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.secondary)
+                                    .offset(x: s.x, y: 26)
+                            }
+                        }
+
+                        // 中线锚点：跟着焦点时间跑，scrollTo 用它把时刻对到中间
+                        Rectangle()
+                            .fill(Color.clear)
+                            .frame(width: 2, height: 100)
+                            .offset(x: xFor(focusSec) - 1, y: 4)
+                            .id("cursor")
                     }
+                    .frame(width: totalWidth, height: 108, alignment: .topLeading)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: TimelineOffsetKey.self,
+                                               value: g.frame(in: .named("tlSpace")).minX)
+                    })
                 }
-
-                // 播放头
-                VStack(spacing: 0) {
-                    Text(clockText(playhead))
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.12))
-                        .cornerRadius(4)
-                    Rectangle()
-                        .fill(Color.primary)
-                        .frame(width: 2, height: 52)
+                .coordinateSpace(name: "tlSpace")
+                .onPreferenceChange(TimelineOffsetKey.self) { minX in
+                    handleScroll(minX: minX, width: geo.size.width)
                 }
-                .frame(width: 40)
-                .offset(x: playheadX - 20, y: 4)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { v in
-                            if dragBase == nil { dragBase = playheadX }
-                            playhead = timeAt(x: (dragBase ?? playheadX) + v.translation.width)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6).onChanged { _ in
+                        if playing {
+                            player.pause()
+                            playing = false
+                            centerTime = playhead
                         }
-                        .onEnded { _ in
-                            dragBase = nil
-                            play(at: playhead)
-                        }
+                    }
                 )
+
+                centerLine
             }
-            .frame(width: totalWidth, height: 108, alignment: .topLeading)
         }
         .frame(height: 112)
         .simultaneousGesture(
             MagnificationGesture()
-                .onChanged { v in
-                    pxPerSec = min(maxZoom, max(minZoom, zoomBase * v))
-                }
+                .onChanged { v in pxPerSec = min(maxZoom, max(minZoom, zoomBase * v)) }
                 .onEnded { _ in zoomBase = pxPerSec }
         )
-        .overlay(alignment: .bottomTrailing) {
-            HStack(spacing: 4) {
-                Button {
-                    zoomBase = max(minZoom, pxPerSec / 1.6)
-                    pxPerSec = zoomBase
-                } label: {
-                    Image(systemName: "minus.magnifyingglass").font(.system(size: 13))
-                }
-                Button {
-                    zoomBase = min(maxZoom, pxPerSec * 1.6)
-                    pxPerSec = zoomBase
-                } label: {
-                    Image(systemName: "plus.magnifyingglass").font(.system(size: 13))
-                }
-            }
-            .buttonStyle(.bordered)
-            .padding(.trailing, 10)
-        }
     }
 
-    // MARK: - 时间与位置映射
+    private var centerLine: some View {
+        VStack(spacing: 0) {
+            Text(clockText(focusSec))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.12))
+                .cornerRadius(4)
+            Rectangle()
+                .fill(Color.accentColor)
+                .frame(width: 2, height: 62)
+        }
+        .frame(width: 70)
+        .allowsHitTesting(false)
+    }
+
+    private func controls(_ proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: 14) {
+            Button {
+                if playing {
+                    player.pause()
+                    playing = false
+                    centerTime = playhead
+                } else {
+                    play(at: centerTime)
+                }
+            } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 36, height: 32)
+            }
+            .buttonStyle(.bordered)
+
+            Text(clockText(focusSec))
+                .font(.system(.footnote, design: .monospaced))
+                .foregroundColor(.secondary)
+
+            Spacer()
+
+            Button {
+                zoomBase = max(minZoom, pxPerSec / 1.6)
+                pxPerSec = zoomBase
+            } label: {
+                Image(systemName: "minus.magnifyingglass").font(.system(size: 13))
+            }
+            .buttonStyle(.bordered)
+
+            Button {
+                zoomBase = min(maxZoom, pxPerSec * 1.6)
+                pxPerSec = zoomBase
+            } label: {
+                Image(systemName: "plus.magnifyingglass").font(.system(size: 13))
+            }
+            .buttonStyle(.bordered)
+
+            Button {
+                showExport = true
+            } label: {
+                Label("下载", systemImage: "square.and.arrow.down")
+                    .font(.footnote)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(.horizontal, 14)
+    }
+
+    // MARK: - 滚动 / 时间映射
+
+    private func handleScroll(minX: CGFloat, width: CGFloat) {
+        guard width > 0 else { return }
+        if Date().timeIntervalSince(autoScrollAt) < 0.6 { return }   // 自己滚出来的，不算用户拖
+        let t = timeAt(x: -minX + width / 2)
+        if abs(t - centerTime) > 0.1 { centerTime = t }
+        schedulePlay(t)
+    }
 
     private func timeAt(x: CGFloat) -> Double {
         for s in segs where x >= s.x && x <= s.x + s.w {
@@ -370,7 +425,25 @@ struct VideoTimelineView: View {
         }
         if let s = segs.last(where: { $0.x + $0.w < x }) { return s.file.endSecondsOfDay }
         if let s = segs.first(where: { $0.x > x }) { return s.file.secondsOfDay }
-        return playhead
+        return centerTime
+    }
+
+    private func schedulePlay(_ t: Double) {
+        seekTask?.cancel()
+        guard !playing else { return }
+        seekTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            if Task.isCancelled { return }
+            if !self.playing { self.play(at: t) }
+        }
+    }
+
+    private func seekAndCenter(_ sec: Double, proxy: ScrollViewProxy) {
+        play(at: sec)
+        autoScrollAt = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            proxy.scrollTo("cursor", anchor: .center)
+        }
     }
 
     private func clockText(_ sec: Double) -> String {
@@ -390,19 +463,25 @@ struct VideoTimelineView: View {
 
     // MARK: - 播放
 
-    private func bootstrap() {
+    private func bootstrap(_ proxy: ScrollViewProxy) {
         guard observer == nil else { return }
         if dayKey.isEmpty { dayKey = days.first ?? "" }
-        if playhead == 0 { playhead = dayFiles.first?.secondsOfDay ?? 12 * 3600 }
+        let t = dayFiles.first?.secondsOfDay ?? 12 * 3600
+        if centerTime == 0 { centerTime = t }
+        if playhead == 0 { playhead = t }
         observer = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
             queue: .main
-        ) { t in
+        ) { time in
             guard let f = currentFile else { return }
-            playhead = f.secondsOfDay + t.seconds
-            if f.durationSec > 0, t.seconds >= f.durationSec - 0.3 {
+            playhead = f.secondsOfDay + time.seconds
+            if f.durationSec > 0, time.seconds >= f.durationSec - 0.3 {
                 advance(from: f)
             }
+        }
+        autoScrollAt = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            proxy.scrollTo("cursor", anchor: .center)
         }
     }
 
@@ -419,6 +498,7 @@ struct VideoTimelineView: View {
             player.replaceCurrentItem(with: AVPlayerItem(url: url))
         }
         playhead = sec
+        centerTime = sec
         player.seek(to: CMTime(seconds: offset, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero) { _ in
             self.player.play()
@@ -431,6 +511,7 @@ struct VideoTimelineView: View {
               idx + 1 < dayFiles.count else {
             player.pause()
             playing = false
+            centerTime = playhead
             return
         }
         play(at: dayFiles[idx + 1].secondsOfDay)
