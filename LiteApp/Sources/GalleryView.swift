@@ -156,11 +156,14 @@ final class TimelineCoordinator: NSObject, UIScrollViewDelegate {
     var padX: CGFloat = 0
     var revision = ""
     var lastWidth: CGFloat = 0
+    var lastLen: CGFloat = 0
     var centerTick = -1
     var isScrubbing = false
     var suppressUntil = Date.distantPast
     var lastReported: Double = -1
     var lastReportAt = Date.distantPast
+    /// true = 竖向标尺（横屏右侧），滚动轴是 y
+    var vertical = false
 
     var onScrub: ((Double) -> Void)?
     var onSettle: ((Double) -> Void)?
@@ -187,16 +190,34 @@ final class TimelineCoordinator: NSObject, UIScrollViewDelegate {
         return segs.first?.x ?? 0
     }
 
+    /// 视口里中线的位置（沿滚动轴）
+    private func axisCenter(_ sv: UIScrollView) -> CGFloat {
+        vertical ? sv.contentOffset.y + sv.bounds.height / 2
+                 : sv.contentOffset.x + sv.bounds.width / 2
+    }
+
+    private func axisLength(_ sv: UIScrollView) -> CGFloat {
+        vertical ? sv.bounds.height : sv.bounds.width
+    }
+
+    private func contentLength(_ sv: UIScrollView) -> CGFloat {
+        vertical ? sv.contentSize.height : sv.contentSize.width
+    }
+
     var centerTime: Double {
         guard let sv = scroll else { return 0 }
-        return time(atContentX: sv.contentOffset.x + sv.bounds.width / 2)
+        return time(atContentX: axisCenter(sv))
     }
 
     func center(on t: Double, animated: Bool) {
-        guard let sv = scroll, sv.bounds.width > 0 else { return }
-        let x = padX + contentX(for: t) - sv.bounds.width / 2
-        let maxX = max(0, sv.contentSize.width - sv.bounds.width)
-        sv.setContentOffset(CGPoint(x: min(max(0, x), maxX), y: 0), animated: animated)
+        guard let sv = scroll else { return }
+        let len = axisLength(sv)
+        guard len > 0 else { return }
+        let c = padX + contentX(for: t) - len / 2
+        let maxC = max(0, contentLength(sv) - len)
+        let v = min(max(0, c), maxC)
+        sv.setContentOffset(vertical ? CGPoint(x: 0, y: v) : CGPoint(x: v, y: 0),
+                            animated: animated)
     }
 
     func scrollViewWillBeginDragging(_ sv: UIScrollView) {
@@ -207,7 +228,7 @@ final class TimelineCoordinator: NSObject, UIScrollViewDelegate {
     func scrollViewDidScroll(_ sv: UIScrollView) {
         // 用户手指在拖 / 惯性中，永远要上报；只有纯程序滚动才按时间戳屏蔽
         if !isScrubbing, Date() < suppressUntil { return }
-        let t = time(atContentX: sv.contentOffset.x + sv.bounds.width / 2)
+        let t = time(atContentX: axisCenter(sv))
         let now = Date()
         if abs(t - lastReported) > 0.2, now.timeIntervalSince(lastReportAt) > 0.04 {
             lastReported = t
@@ -230,13 +251,14 @@ final class TimelineCoordinator: NSObject, UIScrollViewDelegate {
 
     private func settle() {
         guard let sv = scroll else { return }
-        onSettle?(time(atContentX: sv.contentOffset.x + sv.bounds.width / 2))
+        onSettle?(time(atContentX: axisCenter(sv)))
     }
 
     @objc func handleTap(_ g: UITapGestureRecognizer) {
         guard let sv = scroll else { return }
         let p = g.location(in: sv)
-        let t = time(atContentX: p.x + sv.contentOffset.x)
+        let t = vertical ? time(atContentX: p.y + sv.contentOffset.y)
+                         : time(atContentX: p.x + sv.contentOffset.x)
         onTap?(t)
     }
 }
@@ -250,6 +272,7 @@ struct TimelineRuler: UIViewRepresentable {
     let focus: Double
     let follow: Bool
     let centerTick: Int
+    var vertical: Bool = false
 
     var onScrub: (Double) -> Void
     var onSettle: (Double) -> Void
@@ -262,12 +285,13 @@ struct TimelineRuler: UIViewRepresentable {
         let sv = UIScrollView()
         sv.showsHorizontalScrollIndicator = false
         sv.showsVerticalScrollIndicator = false
-        sv.alwaysBounceHorizontal = true
-        sv.alwaysBounceVertical = false
+        sv.alwaysBounceHorizontal = !vertical
+        sv.alwaysBounceVertical = vertical
         sv.contentInsetAdjustmentBehavior = .never
         sv.decelerationRate = .normal
         sv.backgroundColor = .clear
         context.coordinator.scroll = sv
+        context.coordinator.vertical = vertical
         sv.delegate = context.coordinator          // 关键：不设 delegate 就收不到滚动/起拖回调
         let tap = UITapGestureRecognizer(target: context.coordinator,
                                          action: #selector(TimelineCoordinator.handleTap(_:)))
@@ -285,11 +309,15 @@ struct TimelineRuler: UIViewRepresentable {
         c.pxPerSec = pxPerSec
         c.padX = padX
         c.segs = segments
+        c.vertical = vertical
 
-        let widthChanged = abs(c.lastWidth - sv.bounds.width) > 0.5
-        if c.revision != revision || widthChanged {
+        let len = vertical ? sv.bounds.height : sv.bounds.width
+        let cross = vertical ? sv.bounds.width : sv.bounds.height
+        let sizeChanged = abs(c.lastWidth - cross) > 0.5 || abs(c.lastLen - len) > 0.5
+        if c.revision != revision || sizeChanged {
             c.revision = revision
-            c.lastWidth = sv.bounds.width
+            c.lastWidth = cross
+            c.lastLen = len
             rebuild(sv)
             c.suppressUntil = Date().addingTimeInterval(0.35)
             c.center(on: focus, animated: false)
@@ -312,6 +340,28 @@ struct TimelineRuler: UIViewRepresentable {
 
     private func rebuild(_ sv: UIScrollView) {
         sv.subviews.forEach { if !($0 is UIImageView) { $0.removeFromSuperview() } }
+        if vertical {
+            let thick = sv.bounds.width
+            let barW = max(24, thick - 44)
+            for s in segments {
+                let bar = UIView(frame: CGRect(x: (thick - barW) / 2, y: padX + s.x,
+                                               width: barW, height: max(2, s.w)))
+                bar.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.85)
+                bar.layer.cornerRadius = 3
+                sv.addSubview(bar)
+
+                if s.w > 26 {
+                    let label = UILabel(frame: CGRect(x: 8, y: padX + s.x + 2, width: thick - 12, height: 12))
+                    label.text = s.label
+                    label.font = UIFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+                    label.textColor = .secondaryLabel
+                    label.numberOfLines = 1
+                    sv.addSubview(label)
+                }
+            }
+            sv.contentSize = CGSize(width: max(1, sv.bounds.width), height: padX * 2 + contentWidth)
+            return
+        }
         for s in segments {
             let bar = UIView(frame: CGRect(x: padX + s.x, y: 46,
                                            width: max(2, s.w), height: 26))
@@ -453,14 +503,15 @@ struct VideoTimelineView: View {
         }
     }
 
-    /// 横屏版式：左边画面 3/5，右边时间轴 2/5
+    /// 横屏版式：左边画面 4/5，右边竖向时间轴 1/5
     private func landscapeBody(size: CGSize) -> some View {
-        HStack(spacing: 0) {
+        let panelW = max(132, size.width * 0.2)
+        return HStack(spacing: 0) {
             ZStack {
                 Color.black
                 VideoPlayer(player: player)
             }
-            .frame(width: size.width * 0.6, height: size.height)
+            .frame(width: size.width - panelW, height: size.height)
             .clipped()
             .overlay(alignment: .topLeading) {
                 Text(clockText(focusSec))
@@ -488,69 +539,61 @@ struct VideoTimelineView: View {
                 .padding(.top, 10)
             }
 
-            VStack(spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(dayLabel(dayKey))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Text("双指缩放")
-                        .font(.caption2)
-                        .foregroundColor(.secondary.opacity(0.6))
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
+            VStack(spacing: 4) {
+                Text(dayLabel(dayKey))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .padding(.top, 6)
 
-                bigTimeline(height: max(90, size.height * 0.5))
+                bigTimelineV(width: panelW, height: max(120, size.height - 76))
 
                 bigControls
-
-                Spacer(minLength: 0)
+                    .padding(.bottom, 6)
             }
-            .frame(width: size.width * 0.4, height: size.height)
+            .frame(width: panelW, height: size.height)
             .background(Color(uiColor: .secondarySystemBackground))
         }
     }
 
-    private func bigTimeline(height: CGFloat) -> some View {
-        GeometryReader { geo in
-            ZStack {
-                TimelineRuler(segments: segments,
-                              contentWidth: contentWidth,
-                              pxPerSec: pxPerSec,
-                              padX: geo.size.width / 2,
-                              revision: "big|\(dayKey)|\(dayGen)|\(Int(pxPerSec * 1000))|\(dayFiles.count)",
-                              focus: focusSec,
-                              follow: playing,
-                              centerTick: centerTick,
-                              onScrub: { t in
-                                  guard Date() >= reportLockUntil else { return }
-                                  centerTime = t
-                              },
-                              onSettle: { t in
-                                  guard Date() >= reportLockUntil else { return }
-                                  centerTime = t
-                                  play(at: t)
-                              },
-                              onTap: { t in
-                                  guard Date() >= reportLockUntil else { return }
-                                  centerTime = t
-                                  play(at: t)
-                                  centerTick += 1
-                              },
-                              onBeginDrag: {
-                                  if playing {
-                                      player.pause()
-                                      playing = false
-                                      centerTime = playhead
-                                  }
-                              })
-                .frame(height: height)
+    /// 竖向标尺：上下滑动定位，中线固定在时间轴高度的正中
+    private func bigTimelineV(width: CGFloat, height: CGFloat) -> some View {
+        ZStack {
+            TimelineRuler(segments: segments,
+                          contentWidth: contentWidth,
+                          pxPerSec: pxPerSec,
+                          padX: height / 2,
+                          revision: "v|\(dayKey)|\(dayGen)|\(Int(pxPerSec * 1000))|\(dayFiles.count)",
+                          focus: focusSec,
+                          follow: playing,
+                          centerTick: centerTick,
+                          vertical: true,
+                          onScrub: { t in
+                              guard Date() >= reportLockUntil else { return }
+                              centerTime = t
+                          },
+                          onSettle: { t in
+                              guard Date() >= reportLockUntil else { return }
+                              centerTime = t
+                              play(at: t)
+                          },
+                          onTap: { t in
+                              guard Date() >= reportLockUntil else { return }
+                              centerTime = t
+                              play(at: t)
+                              centerTick += 1
+                          },
+                          onBeginDrag: {
+                              if playing {
+                                  player.pause()
+                                  playing = false
+                                  centerTime = playhead
+                              }
+                          })
+            .frame(width: width, height: height)
 
-                centerLine(line: max(40, height - 50))
-            }
+            centerLineH(width: width)
         }
-        .frame(height: height)
+        .frame(width: width, height: height)
         .simultaneousGesture(
             MagnificationGesture()
                 .onChanged { v in pxPerSec = min(maxZoom, max(minZoom, zoomBase * v)) }
@@ -558,31 +601,42 @@ struct VideoTimelineView: View {
         )
     }
 
+    /// 竖向标尺的中线（横线 + 时间气泡）
+    private func centerLineH(width: CGFloat) -> some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.accentColor)
+                .frame(height: 2)
+            Text(clockText(focusSec))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.accentColor)
+                .cornerRadius(3)
+        }
+        .frame(width: width - 8, height: 18)
+        .allowsHitTesting(false)
+    }
+
     private var bigControls: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 10) {
             Button {
                 togglePlay()
             } label: {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 34, height: 28)
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 32, height: 26)
             }
             .buttonStyle(.bordered)
-
-            Text(clockText(focusSec))
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundColor(.secondary)
-
-            Spacer()
 
             Button {
                 showBig = false
             } label: {
-                Text("退出放大").font(.footnote)
+                Text("退出").font(.caption)
             }
+            .buttonStyle(.bordered)
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
     }
 
     private var dayChips: some View {
