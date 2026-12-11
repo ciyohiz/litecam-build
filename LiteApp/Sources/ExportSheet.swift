@@ -37,7 +37,7 @@ struct ExportSheet: View {
         _toText = State(initialValue: ExportSheet.clockText(b))
     }
 
-    /// 需要下载的文件与在文件内的裁剪区间
+    /// 需要读取的文件与在文件内的裁剪区间
     private var clips: [(file: RecFile, offset: Double, duration: Double)] {
         var out: [(RecFile, Double, Double)] = []
         for f in files {
@@ -53,7 +53,8 @@ struct ExportSheet: View {
         clips.reduce(0) { $0 + $1.duration }
     }
 
-    private var needBytes: Int64 {
+    /// 兜底下载时的整段体积参考
+    private var wholeBytes: Int64 {
         clips.reduce(0) { $0 + $1.file.size }
     }
 
@@ -90,13 +91,15 @@ struct ExportSheet: View {
                 } header: {
                     Text("时间范围（精确到秒）")
                 } footer: {
-                    Text("直接输入时间，如 12:05:30，也可只写 120530 或 12:05；只导出这段时间，跨多个录像文件时自动拼接成一段。")
+                    Text("直接输入时间，如 12:05:30，也可只写 120530 或 12:05。")
                 }
 
                 Section {
                     LabeledContent("成片时长", value: durationText(outDuration))
                     LabeledContent("涉及文件", value: "\(clips.count) 个")
-                    LabeledContent("需下载", value: ByteCountFormatter.string(fromByteCount: needBytes, countStyle: .file))
+                    LabeledContent("整段合计", value: ByteCountFormatter.string(fromByteCount: wholeBytes, countStyle: .file))
+                } footer: {
+                    Text("默认直接从记录仪在线截取所选片段，只读需要的那几秒，不下载整段文件；设备不支持在线截取时会自动退回整段下载（体积见「整段合计」）。")
                 }
 
                 Section {
@@ -203,6 +206,11 @@ struct ExportSheet: View {
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 
+    private func sizeText(of url: URL) -> String {
+        let n = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int64) ?? 0
+        return ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+    }
+
     // MARK: - 导出流程
 
     private func runExport() async {
@@ -215,10 +223,40 @@ struct ExportSheet: View {
 
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("LiteCam-\(dayKey)-\(Int(Date().timeIntervalSince1970))")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            busy = false
+            errorText = "没法建临时目录：\(error.localizedDescription)"
+            return
+        }
+        let out = dir.appendingPathComponent("clip-\(dayKey)-\(Int(fromSec))-\(Int(toSec)).mp4")
 
-        // 1) 下载（0-60%），按文件字节数加权
-        let totalBytes = max(1, needBytes)
+        // 1) 在线截取：直接对记录仪的 HTTP 地址按 Range 读所选片段，不落地整段文件
+        let remote = list.compactMap { c -> (url: URL, offset: Double, duration: Double)? in
+            guard let u = c.file.url(host: host) else { return nil }
+            return (u, c.offset, c.duration)
+        }
+        if remote.count == list.count {
+            stage = "在线截取 \(durationText(outDuration))…"
+            let ok = await ClipExporter.exportRemote(clips: remote, to: out) { p in
+                self.progress = p
+            }
+            let size = ((try? FileManager.default.attributesOfItem(atPath: out.path))?[.size] as? Int64) ?? 0
+            if ok, size > 0 {
+                progress = 1
+                stage = "完成 · " + sizeText(of: out)
+                device.append("导出片段 \(clock(fromSec))-\(clock(toSec))（在线截取）")
+                shareItems = [out]
+                busy = false
+                showShare = true
+                return
+            }
+            device.append("在线截取不可用，改为下载整段")
+        }
+
+        // 2) 兜底：下载整段再本地裁剪拼接
+        let totalBytes = max(1, wholeBytes)
         var doneBytes: Int64 = 0
         var localURLs: [String: URL] = [:]
         for (i, clip) in list.enumerated() {
@@ -246,9 +284,7 @@ struct ExportSheet: View {
             return
         }
 
-        // 2) 拼接 + 裁剪（60-100%）
         stage = "合成 \(durationText(outDuration)) 片段"
-        let out = dir.appendingPathComponent("clip-\(dayKey)-\(Int(fromSec))-\(Int(toSec)).mp4")
         let inputs = list.compactMap { c -> (url: URL, offset: Double, duration: Double)? in
             guard let u = localURLs[c.file.name] else { return nil }
             return (url: u, offset: c.offset, duration: c.duration)
@@ -258,8 +294,7 @@ struct ExportSheet: View {
                 self.progress = 0.6 + 0.4 * p
             }
             progress = 1
-            let size = (try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? Int64) ?? nil
-            stage = "完成 · " + ByteCountFormatter.string(fromByteCount: size ?? 0, countStyle: .file)
+            stage = "完成 · " + sizeText(of: out)
             device.append("导出片段 \(clock(fromSec))-\(clock(toSec)) → \(out.lastPathComponent)")
             shareItems = [out]
             busy = false
@@ -306,15 +341,42 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
         Task { @MainActor in self.onProgress?(min(1, frac)) }
     }
 
+    /// 必须在本回调返回前把系统临时文件搬走，否则 URLSession 会把它删掉
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                                 didFinishDownloadingTo location: URL) {
+        let hoard = FileManager.default.temporaryDirectory
+            .appendingPathComponent("litecam-\(UUID().uuidString).part")
+        var moved: URL?
+        var failure: Error?
+        do {
+            try? FileManager.default.removeItem(at: hoard)
+            try FileManager.default.moveItem(at: location, to: hoard)
+            moved = hoard
+        } catch {
+            failure = error
+        }
         Task { @MainActor in
-            guard let dest = self.destination else { return }
+            if let failure {
+                self.finish(.failure(failure))
+                return
+            }
+            guard let hoard = moved, let dest = self.destination else {
+                self.finish(.failure(NSError(domain: "LiteCam", code: -3,
+                                             userInfo: [NSLocalizedDescriptionKey: "下载目标丢失"])))
+                return
+            }
             do {
-                try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.moveItem(at: location, to: dest)
+                let folder = dest.deletingLastPathComponent()
+                if !FileManager.default.fileExists(atPath: folder.path) {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                }
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.moveItem(at: hoard, to: dest)
                 self.finish(.success(dest))
             } catch {
+                try? FileManager.default.removeItem(at: hoard)
                 self.finish(.failure(error))
             }
         }
@@ -337,9 +399,54 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
 // MARK: - 合成与裁剪
 
 enum ClipExporter {
+    /// 在线截取：直接读远端地址，失败或 45 秒没进度就返回 false，让调用方退回下载
+    static func exportRemote(clips: [(url: URL, offset: Double, duration: Double)],
+                             to output: URL,
+                             progress: @escaping (Double) -> Void) async -> Bool {
+        do {
+            let comp = try await compose(clips)
+            try? FileManager.default.removeItem(at: output)
+            guard let s = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else {
+                return false
+            }
+            s.outputURL = output
+            s.outputFileType = .mp4
+            s.shouldOptimizeForNetworkUse = false
+            return await run(s, stallLimit: 45, progress: progress)
+        } catch {
+            return false
+        }
+    }
+
     static func export(clips: [(url: URL, offset: Double, duration: Double)],
                        to output: URL,
                        progress: @escaping (Double) -> Void) async throws {
+        let comp = try await compose(clips)
+        try? FileManager.default.removeItem(at: output)
+
+        // 优先直通（不重编码，快）；失败再重编码
+        if let s = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) {
+            s.outputURL = output
+            s.outputFileType = .mp4
+            s.shouldOptimizeForNetworkUse = false
+            let ok = await run(s, stallLimit: 0, progress: progress)
+            if ok, FileManager.default.fileExists(atPath: output.path) { return }
+        }
+
+        guard let re = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHighestQuality) else {
+            throw NSError(domain: "LiteCam", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "无法创建导出会话"])
+        }
+        re.outputURL = output
+        re.outputFileType = .mp4
+        let ok = await run(re, stallLimit: 0, progress: progress)
+        if !ok {
+            throw re.error ?? NSError(domain: "LiteCam", code: -2,
+                                      userInfo: [NSLocalizedDescriptionKey: "导出失败"])
+        }
+    }
+
+    private static func compose(_ clips: [(url: URL, offset: Double, duration: Double)]) async throws -> AVMutableComposition {
         let comp = AVMutableComposition()
         var cursor = CMTime.zero
 
@@ -361,35 +468,25 @@ enum ClipExporter {
             }
             cursor = CMTimeAdd(cursor, range.duration)
         }
-
-        try? FileManager.default.removeItem(at: output)
-
-        // 优先直通（不重编码，快）；失败再重编码
-        if let s = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) {
-            s.outputURL = output
-            s.outputFileType = .mp4
-            s.shouldOptimizeForNetworkUse = false
-            let ok = await run(s, progress: progress)
-            if ok, FileManager.default.fileExists(atPath: output.path) { return }
-        }
-
-        guard let re = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHighestQuality) else {
-            throw NSError(domain: "LiteCam", code: -1,
-                          userInfo: [NSLocalizedDescriptionKey: "无法创建导出会话"])
-        }
-        re.outputURL = output
-        re.outputFileType = .mp4
-        let ok = await run(re, progress: progress)
-        if !ok {
-            throw re.error ?? NSError(domain: "LiteCam", code: -2,
-                                      userInfo: [NSLocalizedDescriptionKey: "导出失败"])
-        }
+        return comp
     }
 
+    /// stallLimit > 0 时，进度 stallLimit 秒不动就取消（远端取不动了就走兜底）
     private static func run(_ session: AVAssetExportSession,
+                            stallLimit: TimeInterval,
                             progress: @escaping (Double) -> Void) async -> Bool {
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
-            progress(Double(session.progress))
+        var lastValue = -1.0
+        var lastChange = Date()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            let p = Double(session.progress)
+            progress(p)
+            if p > lastValue + 0.001 {
+                lastValue = p
+                lastChange = Date()
+            } else if stallLimit > 0, Date().timeIntervalSince(lastChange) > stallLimit {
+                session.cancelExport()
+                lastChange = Date()
+            }
         }
         let ok: Bool = await withCheckedContinuation { cont in
             session.exportAsynchronously {
