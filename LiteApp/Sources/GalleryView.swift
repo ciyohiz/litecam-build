@@ -205,7 +205,8 @@ final class TimelineCoordinator: NSObject, UIScrollViewDelegate {
     }
 
     func scrollViewDidScroll(_ sv: UIScrollView) {
-        if Date() < suppressUntil { return }
+        // 用户手指在拖 / 惯性中，永远要上报；只有纯程序滚动才按时间戳屏蔽
+        if !isScrubbing, Date() < suppressUntil { return }
         let t = time(atContentX: sv.contentOffset.x + sv.bounds.width / 2)
         let now = Date()
         if abs(t - lastReported) > 0.2, now.timeIntervalSince(lastReportAt) > 0.04 {
@@ -267,6 +268,7 @@ struct TimelineRuler: UIViewRepresentable {
         sv.decelerationRate = .normal
         sv.backgroundColor = .clear
         context.coordinator.scroll = sv
+        sv.delegate = context.coordinator          // 关键：不设 delegate 就收不到滚动/起拖回调
         let tap = UITapGestureRecognizer(target: context.coordinator,
                                          action: #selector(TimelineCoordinator.handleTap(_:)))
         tap.cancelsTouchesInView = false
