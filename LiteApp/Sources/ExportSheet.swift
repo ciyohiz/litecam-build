@@ -19,6 +19,8 @@ struct ExportSheet: View {
     @State private var busy = false
     @State private var progress: Double = 0
     @State private var stage = ""
+    @State private var startedAt: Date?
+    @State private var now = Date()
     @State private var shareItems: [URL] = []
     @State private var showShare = false
     @State private var errorText: String?
@@ -105,14 +107,23 @@ struct ExportSheet: View {
                 Section {
                     if busy {
                         VStack(alignment: .leading, spacing: 6) {
-                            ProgressView(value: progress)
+                            ProgressView(value: min(max(progress, 0), 1))
                             HStack {
                                 Text(stage).font(.footnote).foregroundColor(.secondary)
                                 Spacer()
-                                Text("\(Int(progress * 100))%")
+                                Text("\(Int(min(max(progress, 0), 1) * 100))%")
                                     .font(.system(.footnote, design: .monospaced))
                                     .foregroundColor(.secondary)
                             }
+                            HStack(spacing: 6) {
+                                Text(elapsedText)
+                                Spacer()
+                                if progress <= 0.001 {
+                                    Text("正在读取/合成，进度会稍后跟上")
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundColor(.secondary.opacity(0.8))
                         }
                     }
                     if let errorText {
@@ -123,7 +134,7 @@ struct ExportSheet: View {
                     } label: {
                         HStack {
                             Spacer()
-                            Text(busy ? "导出中…" : "导出所选时间段")
+                            Text(busy ? "导出中 \(Int(min(max(progress, 0), 1) * 100))%" : "导出所选时间段")
                             Spacer()
                         }
                     }
@@ -136,7 +147,15 @@ struct ExportSheet: View {
             .sheet(isPresented: $showShare) {
                 ShareSheet(items: shareItems)
             }
+            .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { t in
+                now = t
+            }
         }
+    }
+
+    private var elapsedText: String {
+        guard let s = startedAt else { return " " }
+        return "已用 \(max(0, Int(now.timeIntervalSince(s)))) 秒"
     }
 
     private func clock(_ sec: Double) -> String {
@@ -218,6 +237,8 @@ struct ExportSheet: View {
         errorText = nil
         shareItems = []
         progress = 0
+        startedAt = Date()
+        now = Date()
         let list = clips
         guard !list.isEmpty else { busy = false; return }
 
@@ -448,25 +469,37 @@ enum ClipExporter {
 
     private static func compose(_ clips: [(url: URL, offset: Double, duration: Double)]) async throws -> AVMutableComposition {
         let comp = AVMutableComposition()
+        // 只建一条视频轨 + 一条音频轨，各段按时间顺序接在同一轨上；
+        // 每段各建一条轨会变并排图层，导出只剩第一段、后面全黑。
+        let videoLane = comp.addMutableTrack(withMediaType: .video,
+                                             preferredTrackID: kCMPersistentTrackID_Invalid)
+        let audioLane = comp.addMutableTrack(withMediaType: .audio,
+                                             preferredTrackID: kCMPersistentTrackID_Invalid)
         var cursor = CMTime.zero
 
         for c in clips {
             let asset = AVURLAsset(url: c.url)
+            let assetSeconds = (try? await asset.load(.duration).seconds) ?? 0
+            let offset = max(0, min(c.offset, max(0, assetSeconds - 0.2)))
+            let dur = min(max(0.2, c.duration), max(0.2, assetSeconds - offset))
             let range = CMTimeRange(
-                start: CMTime(seconds: max(0, c.offset), preferredTimescale: 600),
-                duration: CMTime(seconds: max(0.2, c.duration), preferredTimescale: 600))
+                start: CMTime(seconds: offset, preferredTimescale: 600),
+                duration: CMTime(seconds: dur, preferredTimescale: 600))
 
-            if let v = try await asset.loadTracks(withMediaType: .video).first,
-               let track = comp.addMutableTrack(withMediaType: .video,
-                                                preferredTrackID: kCMPersistentTrackID_Invalid) {
-                try track.insertTimeRange(range, of: v, at: cursor)
-            }
+            guard let v = try await asset.loadTracks(withMediaType: .video).first else { continue }
+            guard let videoLane else { continue }
+            try videoLane.insertTimeRange(range, of: v, at: cursor)
+
             if let a = try? await asset.loadTracks(withMediaType: .audio).first,
-               let atrack = comp.addMutableTrack(withMediaType: .audio,
-                                                 preferredTrackID: kCMPersistentTrackID_Invalid) {
-                try? atrack.insertTimeRange(range, of: a, at: cursor)
+               let audioLane {
+                try? audioLane.insertTimeRange(range, of: a, at: cursor)
             }
             cursor = CMTimeAdd(cursor, range.duration)
+        }
+
+        // 没音频就删掉空轨，避免导出器为一条空音轨报错
+        if let a = audioLane, a.segments.isEmpty {
+            comp.removeTrack(a)
         }
         return comp
     }
@@ -494,7 +527,7 @@ enum ClipExporter {
             }
         }
         timer.invalidate()
-        progress(1)
+        if ok { progress(1) }
         return ok
     }
 }
