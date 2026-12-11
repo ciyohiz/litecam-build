@@ -50,6 +50,7 @@ final class RTSPClient: NSObject, ObservableObject {
     private var fpsMark = Date()
     private var resText = "-"
     private var lastTs: UInt32 = 0
+    private var lastRTPAt = Date()
 
     // MARK: - 对外接口
 
@@ -380,19 +381,43 @@ final class RTSPClient: NSObject, ObservableObject {
                 return
             }
             self.playing = true
+            self.lastRTPAt = Date()
             DispatchQueue.main.async {
                 self.status = "播放中 \(self.activePath)"
                 self.running = true
             }
             self.note("播放中")
-            // 5 秒没帧就报出来，避免“播放中”假成功
-            self.queue.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self, self.runningFlag, self.playing else { return }
-                if self.frames == 0 && self.lastTs == 0 {
-                    self.note("PLAY 成功但 5 秒内没有收到 RTP 数据")
-                }
-            }
+            self.startKeepAlive(token: self.attemptToken)
+            // 实测 rtsp_demo 会话很短，不喂保活会被掐；这里同时盯住 RTP 是否还在来
+            self.watchStall(token: self.attemptToken)
         })
+    }
+
+    /// 每 3 秒发一次 OPTIONS 保活（rtsp_demo 的 Public 里没有 GET_PARAMETER）
+    private func startKeepAlive(token: Int) {
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.runningFlag, self.attemptToken == token, self.playing else { return }
+            if let c = self.conn {
+                let msg = "OPTIONS rtsp://\(self.host):554 RTSP/1.0\r\nCSeq: 9001\r\n"
+                    + "Session: \(self.sessionID)\r\nUser-Agent: Lavf58.76.100\r\n\r\n"
+                c.send(content: Data(msg.utf8), completion: .contentProcessed { _ in })
+            }
+            self.startKeepAlive(token: token)
+        }
+    }
+
+    private func watchStall(token: Int) {
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.runningFlag, self.attemptToken == token, self.playing else { return }
+            if Date().timeIntervalSince(self.lastRTPAt) > 6 {
+                self.note("6 秒没有 RTP，重新握手")
+                self.playing = false
+                self.attemptIndex = max(0, self.attemptIndex - 1)
+                self.nextAttempt()
+                return
+            }
+            self.watchStall(token: token)
+        }
     }
 
     private var trackControl = ""
@@ -517,7 +542,7 @@ final class RTSPClient: NSObject, ObservableObject {
             }
             if let e = error {
                 if self.playing {
-                    self.fail("接收错误：\(e.localizedDescription)")
+                    self.note("控制通道中断（\(e.localizedDescription)），继续收 RTP")
                 } else {
                     self.note("连接中断：\(e.localizedDescription)")
                     self.nextAttempt()
@@ -525,10 +550,10 @@ final class RTSPClient: NSObject, ObservableObject {
                 return
             }
             if done {
-                self.note("连接被关闭")
+                self.note("控制通道被关闭，画面继续")
                 if self.pending != nil {
                     self.pending = nil
-                    self.nextAttempt()
+                    if !self.playing { self.nextAttempt() }
                 }
                 return
             }
@@ -588,6 +613,7 @@ final class RTSPClient: NSObject, ObservableObject {
     // MARK: - RTP
 
     private func handleRTP(_ pkt: Data) {
+        lastRTPAt = Date()
         guard pkt.count > 12 else { return }
         let i = pkt.startIndex
         let marker = (pkt[i + 1] & 0x80) != 0

@@ -131,6 +131,13 @@ struct LiveView: View {
                                     .foregroundColor(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            Button {
+                                UIPasteboard.general.string = (mode == 0 ? tail.log : rtsp.log).joined(separator: "\n")
+                            } label: {
+                                Label("复制日志", systemImage: "doc.on.doc").font(.footnote)
+                            }
+                            .buttonStyle(.bordered)
+                            .padding(.top, 4)
                         }
                     } label: {
                         Text(mode == 0 ? "连续日志" : "RTSP 日志").font(.footnote)
@@ -154,7 +161,7 @@ struct LiveView: View {
         case 1:
             return "抓拍模式每秒向记录仪要一张实拍照片，画面不快但一定能看到当前情况。"
         default:
-            return "RTSP 模式走 554 端口，本机固件目前不应答，保留做备用。"
+            return "RTSP 模式：先用 client.cgi 注册本机 IP，再走 /livestream/12；UDP 优先，失败自动转 TCP 交织。"
         }
     }
 
