@@ -564,7 +564,7 @@ final class RTSPClient: NSObject, ObservableObject {
             let gotCseq = Int(cseqStr.trimmingCharacters(in: .whitespaces)) ?? -1
             if let p = pending, p.0 == gotCseq {
                 pending = nil
-                p.1(code, String(decoding: head, as: UTF8.self), String(decoding: body, as: UTF8.self))
+                p.1(code, head, String(decoding: body, as: UTF8.self))
             }
         }
     }
