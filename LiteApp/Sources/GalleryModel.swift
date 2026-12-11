@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import SwiftUI
 import AVFoundation
 
 // MARK: - 文件模型
@@ -93,7 +94,10 @@ struct RecFile: Identifiable, Hashable {
     var secondsOfDay: Double {
         guard let d = startDate else { return 0 }
         let c = Calendar.current.dateComponents([.hour, .minute, .second], from: d)
-        return Double((c.hour ?? 0) * 3600 + (c.minute ?? 0) * 60 + (c.second ?? 0))
+        let h = c.hour ?? 0
+        let m = c.minute ?? 0
+        let s = c.second ?? 0
+        return Double(h * 3600 + m * 60 + s)
     }
 
     var endSecondsOfDay: Double { secondsOfDay + durationSec }

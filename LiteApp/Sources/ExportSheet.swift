@@ -97,11 +97,7 @@ struct ExportSheet: View {
             }
             .navigationTitle("下载视频")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") { dismiss() }
-                }
-            }
+            .navigationBarItems(trailing: Button("关闭") { dismiss() })
             .sheet(isPresented: $showShare) {
                 ShareSheet(items: shareItems)
             }

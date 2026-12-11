@@ -467,11 +467,7 @@ struct PhotoArea: View {
                     RemotePhotoView(url: u)
                         .navigationTitle(f.timeText)
                         .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .navigationBarTrailing) {
-                                Button("关闭") { viewing = nil }
-                            }
-                        }
+                        .navigationBarItems(trailing: Button("关闭") { viewing = nil })
                 }
             }
         }
