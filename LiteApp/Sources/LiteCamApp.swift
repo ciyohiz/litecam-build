@@ -20,8 +20,6 @@ struct RootView: View {
                 .tabItem { Label("实时", systemImage: "video.fill") }
             GalleryView()
                 .tabItem { Label("录像", systemImage: "film.fill") }
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
     }
 }

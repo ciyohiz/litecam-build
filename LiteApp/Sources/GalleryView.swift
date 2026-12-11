@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import UIKit
 
 struct RecFile: Identifiable, Hashable {
     let id = UUID()
@@ -82,6 +83,7 @@ struct GalleryView: View {
     @State private var errorText: String?
     @State private var isPhoto = false
     @State private var playing: PlayItem?
+    @State private var viewing: PlayItem?
     @State private var debug = ""
 
     var body: some View {
@@ -95,8 +97,14 @@ struct GalleryView: View {
                     List(files) { f in
                         Button {
                             guard let u = f.url(host: device.host) else { return }
-                            device.append("播放 \(u.lastPathComponent)")
-                            playing = PlayItem(url: u)
+                            if isPhoto {
+                                // 照片走图片查看器，绝不能扔给 AVPlayer（会黑屏）
+                                device.append("查看照片 \(u.lastPathComponent)")
+                                viewing = PlayItem(url: u)
+                            } else {
+                                device.append("播放 \(u.lastPathComponent)")
+                                playing = PlayItem(url: u)
+                            }
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -114,7 +122,7 @@ struct GalleryView: View {
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Image(systemName: "play.circle").font(.title3)
+                                Image(systemName: isPhoto ? "photo.circle" : "play.circle").font(.title3)
                             }
                         }
                     }
@@ -158,6 +166,18 @@ struct GalleryView: View {
                         .toolbar {
                             ToolbarItem(placement: .navigationBarTrailing) {
                                 Button("关闭") { playing = nil }
+                            }
+                        }
+                }
+            }
+            .sheet(item: $viewing) { item in
+                NavigationStack {
+                    RemotePhotoView(url: item.url)
+                        .navigationTitle(item.url.lastPathComponent)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarTrailing) {
+                                Button("关闭") { viewing = nil }
                             }
                         }
                 }
@@ -239,6 +259,62 @@ struct GalleryView: View {
             }
         }
         return []
+    }
+}
+
+/// 远程照片查看器：自己下 data 再解码，支持双击放大、拖动
+struct RemotePhotoView: View {
+    let url: URL
+    @State private var image: UIImage?
+    @State private var failed: String?
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { v in scale = min(max(lastScale * v, 1), 6) }
+                            .onEnded { _ in lastScale = scale }
+                    )
+                    .onTapGesture(count: 2) {
+                        scale = 1
+                        lastScale = 1
+                    }
+            } else if let failed {
+                Text(failed)
+                    .font(.footnote)
+                    .foregroundColor(.white.opacity(0.8))
+                    .multilineTextAlignment(.center)
+                    .padding()
+            } else {
+                ProgressView().tint(.white)
+            }
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        do {
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                failed = "图片 HTTP 错误"
+                return
+            }
+            guard let img = UIImage(data: data) else {
+                failed = "解码失败（\(data.count) 字节）"
+                return
+            }
+            image = img
+        } catch {
+            failed = "下载失败：\(error.localizedDescription)"
+        }
     }
 }
 

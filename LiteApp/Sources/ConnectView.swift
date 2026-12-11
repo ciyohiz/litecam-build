@@ -24,6 +24,18 @@ struct ConnectView: View {
                 }
 
                 Section {
+                    TextField("记录仪地址（默认 192.168.0.1）", text: $device.host)
+                        .keyboardType(.numbersAndPunctuation)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Toggle("请求签名", isOn: $device.signEnabled)
+                } header: {
+                    Text("连接参数")
+                } footer: {
+                    Text("手机先连记录仪热点（70mai_xxx），地址一般不用改。")
+                }
+
+                Section {
                     Button {
                         Task { await device.probe() }
                     } label: {

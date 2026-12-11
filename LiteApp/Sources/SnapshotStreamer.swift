@@ -7,17 +7,45 @@ final class SnapshotStreamer: ObservableObject {
     @Published var running = false
     @Published var status = "未开始"
     @Published var fps = 0.0
+    @Published var resText = "-"
     @Published var log: [String] = []
 
     private var task: Task<Void, Never>?
     private var frames = 0
     private var mark = Date()
 
-    func start(host: String) {
+    /// 只拍一张（抓拍页的「拍一张」）
+    func once(host: String) {
+        stop()
+        running = true
+        status = "拍照中…"
+        note("抓拍 \(host)")
+        task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (img, path) = try await Self.capture(host: host)
+                await MainActor.run {
+                    self.image = img
+                    self.resText = "\(Int(img.size.width))x\(Int(img.size.height))"
+                    self.status = "已拍 \(path)"
+                    self.running = false
+                    self.note("抓拍成功 \(self.resText) \(path)")
+                }
+            } catch {
+                await MainActor.run {
+                    self.status = "抓拍失败：\(error.localizedDescription)"
+                    self.running = false
+                    self.note("抓拍失败 \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func start(host: String, interval: Double = 1.0) {
         stop()
         running = true
         status = "抓拍中…"
-        note("抓拍 \(host)")
+        note("抓拍 \(host) 间隔 \(interval)s")
         task = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
@@ -26,6 +54,7 @@ final class SnapshotStreamer: ObservableObject {
                     let (img, path) = try await Self.capture(host: host)
                     await MainActor.run {
                         self.image = img
+                        self.resText = "\(Int(img.size.width))x\(Int(img.size.height))"
                         self.frames += 1
                         self.status = "抓拍中 · \(path)"
                         let now = Date()
@@ -39,7 +68,7 @@ final class SnapshotStreamer: ObservableObject {
                     await MainActor.run { self.status = "抓拍失败：\(error.localizedDescription)" }
                 }
                 let cost = Date().timeIntervalSince(t0)
-                let wait = max(0.15, 1.0 - cost)
+                let wait = max(0.05, interval - cost)
                 try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             }
         }
