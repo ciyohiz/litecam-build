@@ -13,6 +13,7 @@ struct LiteCamApp: App {
     }
 }
 
+/// 页面本身锁竖屏；全屏播放由画面层自己转 90°，不受系统方向锁影响
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
@@ -20,24 +21,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-/// 全屏播放时按需转横屏（iOS 16+ 用 requestGeometryUpdate，老系统用 UIDevice 兜底）
 enum Orientation {
     static var allowLandscape = false
 
+    /// 尽量让系统自己也转（转成功就不需要再旋转画面）
     static func request(_ mask: UIInterfaceOrientationMask) {
         allowLandscape = (mask != .portrait)
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first else { return }
+        scene.windows.forEach { $0.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
         if #available(iOS 16.0, *) {
-            if let scene = UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene }).first {
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
-                for w in scene.windows {
-                    w.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-                }
-            }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
         }
-        let value: UIDeviceOrientation = (mask == .portrait) ? .portrait : .landscapeRight
-        UIDevice.current.setValue(value.rawValue, forKey: "orientation")
-        UIViewController.attemptRotationToDeviceOrientation()
     }
 
     static var isLandscapeNow: Bool {

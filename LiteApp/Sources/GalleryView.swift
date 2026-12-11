@@ -85,6 +85,7 @@ struct GalleryView: View {
     @State private var playing: PlayItem?
     @State private var viewing: PlayItem?
     @State private var debug = ""
+    @StateObject private var thumbs = ThumbStore()
 
     var body: some View {
         NavigationStack {
@@ -106,7 +107,8 @@ struct GalleryView: View {
                                 playing = PlayItem(url: u)
                             }
                         } label: {
-                            HStack {
+                            HStack(spacing: 10) {
+                                ThumbView(file: f, host: device.host, isPhoto: isPhoto, store: thumbs)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(f.timeText).font(.body)
                                     HStack(spacing: 8) {
@@ -149,6 +151,7 @@ struct GalleryView: View {
                     .pickerStyle(.segmented)
                     .frame(width: 140)
                     .onChange(of: isPhoto) { _ in
+                        thumbs.clear()
                         Task { await load() }
                     }
                 }
@@ -191,6 +194,7 @@ struct GalleryView: View {
     private func load() async {
         loading = true
         errorText = nil
+        thumbs.clear()
         defer { loading = false }
 
         await device.refreshSD()
@@ -315,6 +319,96 @@ struct RemotePhotoView: View {
         } catch {
             failed = "下载失败：\(error.localizedDescription)"
         }
+    }
+}
+
+/// 缩略图缓存：照片直接下 JPG 缩图，视频用 AVAssetImageGenerator 抓第 2 秒的帧
+@MainActor
+final class ThumbStore: ObservableObject {
+    @Published private(set) var images: [String: UIImage] = [:]
+    private var inFlight = Set<String>()
+    private let gate = ThumbGate(limit: 2)
+
+    func clear() {
+        images.removeAll()
+        inFlight.removeAll()
+    }
+
+    func request(_ f: RecFile, host: String, isPhoto: Bool) {
+        guard images[f.name] == nil, !inFlight.contains(f.name),
+              let url = f.url(host: host) else { return }
+        inFlight.insert(f.name)
+        let key = f.name
+        Task {
+            await gate.acquire()
+            let img = isPhoto ? await Self.photoThumb(url) : await Self.videoThumb(url)
+            await gate.release()
+            inFlight.remove(key)
+            if let img { images[key] = img }
+        }
+    }
+
+    private static func photoThumb(_ url: URL) async -> UIImage? {
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let img = UIImage(data: data) else { return nil }
+        return img.preparingThumbnail(of: CGSize(width: 320, height: 180))
+    }
+
+    private static func videoThumb(_ url: URL) async -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 480, height: 270)
+        let tol = CMTime(seconds: 2, preferredTimescale: 600)
+        gen.requestedTimeToleranceBefore = tol
+        gen.requestedTimeToleranceAfter = tol
+        let t = CMTime(seconds: 2, preferredTimescale: 600)
+        guard let result = try? await gen.image(at: t) else { return nil }
+        return UIImage(cgImage: result.image)
+    }
+}
+
+/// 限制同时向记录仪发起的取图请求数
+actor ThumbGate {
+    private let limit: Int
+    private var active = 0
+
+    init(limit: Int) { self.limit = limit }
+
+    func acquire() async {
+        while active >= limit {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        active += 1
+    }
+
+    func release() {
+        active = max(0, active - 1)
+    }
+}
+
+struct ThumbView: View {
+    let file: RecFile
+    let host: String
+    let isPhoto: Bool
+    @ObservedObject var store: ThumbStore
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.15))
+            if let img = store.images[file.name] {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: isPhoto ? "photo" : "film")
+                    .font(.system(size: 18))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(width: 104, height: 58)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .onAppear { store.request(file, host: host, isPhoto: isPhoto) }
     }
 }
 
