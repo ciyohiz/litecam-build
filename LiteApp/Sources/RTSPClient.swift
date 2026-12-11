@@ -25,14 +25,16 @@ final class RTSPClient: NSObject, ObservableObject {
     private var isH265 = false
     private var runningFlag = false
 
-    // 多组合探测：路径 × 传输方式
+    // 多组合探测：路径 × 带不带 track × 传输方式
     private var host = ""
-    private var attemptList: [(path: String, udp: Bool)] = []
+    private var attemptList: [(path: String, useTrack: Bool, udp: Bool)] = []
     private var attemptIndex = 0
     private var playing = false
     private var udpListener: NWListener?
     private var udpConn: NWConnection?
     private var clientPort: UInt16 = 0
+    private var currentPath = ""
+    private var currentUseTrack = true
 
     // 参数集
     private var paramSets: [Int: Data] = [:]
@@ -62,11 +64,38 @@ final class RTSPClient: NSObject, ObservableObject {
         playing = false
         self.host = host
         layer.videoGravity = .resizeAspect
-        // 先 UDP 后 TCP，每条路径两轮
-        attemptList = Self.pathOrder.flatMap { p in [(path: p, udp: true), (path: p, udp: false)] }
+        attemptList = Self.pathOrder.flatMap { p in
+            [(path: p, useTrack: true, udp: true),
+             (path: p, useTrack: true, udp: false),
+             (path: p, useTrack: false, udp: true),
+             (path: p, useTrack: false, udp: false)]
+        }
         attemptIndex = 0
-        note("开始探测 \(host):554（UDP/TCP 各一轮）")
-        nextAttempt()
+        note("开始探测 \(host):554（共 \(attemptList.count) 组）")
+        // 先做一遍 HTTP 侧授权：不少 70mai 固件要先拿到推流授权才肯开 RTSP 会话
+        preAuthorize { [weak self] in self?.nextAttempt() }
+    }
+
+    /// 取流前的 HTTP 前置：设备属性 → 相册访问 → 推流授权
+    private func preAuthorize(_ done: @escaping () -> Void) {
+        let dc = DeviceClient(host: host, connectKey: "", signEnabled: true)
+        let steps: [(String, [(String, String)])] = [
+            ("getdeviceattr.cgi", []),
+            ("setaccessalbum.cgi", [("enable", "1")]),
+            ("getstreamlicensed.cgi", [("getstream", "1"), ("voice_talkback", "0")])
+        ]
+        Task {
+            for (cgi, params) in steps {
+                if !self.runningFlag { return }
+                do {
+                    let r = try await dc.requestReply(cgi, params, sign: true, timeout: 6)
+                    self.note("\(cgi) → \(r.status) \(DeviceClient.brief(r.json, limit: 120))")
+                } catch {
+                    self.note("\(cgi) → 失败 \(error.localizedDescription)")
+                }
+            }
+            if self.runningFlag { done() }
+        }
     }
 
     private func nextAttempt() {
@@ -77,9 +106,11 @@ final class RTSPClient: NSObject, ObservableObject {
         }
         let a = attemptList[attemptIndex]
         attemptIndex += 1
+        currentPath = a.path
+        currentUseTrack = a.useTrack
         DispatchQueue.main.async { self.activePath = a.path }
-        setStatus("DESCRIBE \(a.path) [\(a.udp ? "UDP" : "TCP")]")
-        note("DESCRIBE \(a.path) [\(a.udp ? "UDP" : "TCP")]")
+        setStatus("连接 \(a.path)")
+        note("尝试 \(a.path)\(a.useTrack ? " + track" : " 不带 track") [\(a.udp ? "UDP" : "TCP")]")
 
         conn?.cancel()
         conn = nil
@@ -93,14 +124,17 @@ final class RTSPClient: NSObject, ObservableObject {
             guard let self, self.runningFlag else { return }
             switch st {
             case .ready:
-                self.describe(path: a.path) { [weak self] code, sdp in
+                self.options { [weak self] in
                     guard let self, self.runningFlag else { return }
-                    guard code == 200, !sdp.isEmpty, self.parseSDP(sdp) else {
-                        self.note("\(a.path) → \(code)")
-                        self.nextAttempt()
-                        return
+                    self.describe(path: a.path) { [weak self] code, sdp in
+                        guard let self, self.runningFlag else { return }
+                        guard code == 200, !sdp.isEmpty, self.parseSDP(sdp) else {
+                            self.note("\(a.path) → \(code)")
+                            self.nextAttempt()
+                            return
+                        }
+                        self.setup(udp: a.udp)
                     }
-                    self.setup(udp: a.udp)
                 }
             case .failed(let e):
                 self.note("TCP 失败：\(e.localizedDescription)")
@@ -113,6 +147,17 @@ final class RTSPClient: NSObject, ObservableObject {
         }
         c.start(queue: queue)
         receiveLoop()
+    }
+
+    /// OPTIONS 探一下服务器实现，日志里能看 Server/Public
+    private func options(_ done: @escaping () -> Void) {
+        request("OPTIONS rtsp://\(host):554 RTSP/1.0\r\n") { [weak self] code, head in
+            guard let self, self.runningFlag else { return }
+            let server = self.headerValue(head, "server") ?? "-"
+            let pub = self.headerValue(head, "public") ?? "-"
+            self.note("OPTIONS → \(code) Server=\(server) Public=\(pub)")
+            done()
+        }
     }
 
     func stop() {
@@ -167,7 +212,7 @@ final class RTSPClient: NSObject, ObservableObject {
 
     private func request(_ head: String, _ done: @escaping (Int, String) -> Void) {
         cseq += 1
-        let body = head + "CSeq: \(cseq)\r\nUser-Agent: LiteCam/1.2\r\n\r\n"
+        let body = head + "CSeq: \(cseq)\r\nUser-Agent: Lavf58.76.100\r\n\r\n"
         pending = (cseq, done)
         guard let d = body.data(using: .utf8), let c = conn else {
             done(-1, "")
@@ -177,7 +222,7 @@ final class RTSPClient: NSObject, ObservableObject {
     }
 
     private func setup(udp: Bool) {
-        let trackURL = normalizedTrackURL()
+        let trackURL = normalizedTrackURL(path: currentPath, useTrack: currentUseTrack)
         setStatus("SETUP \(udp ? "UDP" : "TCP")")
         note("SETUP \(trackURL) [\(udp ? "UDP" : "TCP")]")
 
@@ -211,14 +256,22 @@ final class RTSPClient: NSObject, ObservableObject {
         })
     }
 
-    /// SDP 的 a=control 常见形如 `//track1`，拼到 base 会变成双斜杠，部分固件会直接 RST。
-    private func normalizedTrackURL() -> String {
+    /// SDP 的 a=control 常见形如 `//track1`：必须拼回路径（`/livestream/12/track1`），
+    /// 拼成 `/track1` 会被固件当不存在，`/livestream/12//track1` 则直接 RST。
+    private func normalizedTrackURL(path: String, useTrack: Bool) -> String {
         let control = trackControl
-        if control.lowercased().hasPrefix("rtsp://") { return collapseSlashes(control) }
-        if control.isEmpty { return baseURL }
-        if control.hasPrefix("/") { return collapseSlashes("rtsp://\(host):554" + control) }
-        let joined = baseURL + (baseURL.hasSuffix("/") ? "" : "/") + control
-        return collapseSlashes(joined)
+        if control.lowercased().hasPrefix("rtsp://") {
+            return collapseSlashes(control)
+        }
+        var c = control
+        while c.hasPrefix("/") { c.removeFirst() }
+        if !useTrack || c.isEmpty {
+            return "rtsp://\(host):554\(path)"
+        }
+        if c.hasPrefix(path.dropFirst()) {          // control 已含整条路径
+            return collapseSlashes("rtsp://\(host):554/\(c)")
+        }
+        return collapseSlashes("rtsp://\(host):554\(path)/\(c)")
     }
 
     private func collapseSlashes(_ s: String) -> String {
@@ -288,6 +341,13 @@ final class RTSPClient: NSObject, ObservableObject {
                 self.running = true
             }
             self.note("播放中")
+            // 5 秒没帧就报出来，避免“播放中”假成功
+            self.queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.runningFlag, self.playing else { return }
+                if self.frames == 0 && self.lastTs == 0 {
+                    self.note("PLAY 成功但 5 秒内没有收到 RTP 数据")
+                }
+            }
         })
     }
 
@@ -422,6 +482,10 @@ final class RTSPClient: NSObject, ObservableObject {
             }
             if done {
                 self.note("连接被关闭")
+                if self.pending != nil {
+                    self.pending = nil
+                    self.nextAttempt()
+                }
                 return
             }
             self.receiveLoop()
