@@ -20,20 +20,30 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-/// 全屏播放时临时放开横屏
+/// 全屏播放时按需转横屏（iOS 16+ 用 requestGeometryUpdate，老系统用 UIDevice 兜底）
 enum Orientation {
     static var allowLandscape = false
 
-    static func toLandscape() {
-        allowLandscape = true
-        UIDevice.current.setValue(UIInterfaceOrientation.landscapeRight.rawValue, forKey: "orientation")
+    static func request(_ mask: UIInterfaceOrientationMask) {
+        allowLandscape = (mask != .portrait)
+        if #available(iOS 16.0, *) {
+            if let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
+                for w in scene.windows {
+                    w.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+            }
+        }
+        let value: UIDeviceOrientation = (mask == .portrait) ? .portrait : .landscapeRight
+        UIDevice.current.setValue(value.rawValue, forKey: "orientation")
         UIViewController.attemptRotationToDeviceOrientation()
     }
 
-    static func toPortrait() {
-        allowLandscape = false
-        UIDevice.current.setValue(UIInterfaceOrientation.portrait.rawValue, forKey: "orientation")
-        UIViewController.attemptRotationToDeviceOrientation()
+    static var isLandscapeNow: Bool {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first else { return false }
+        return scene.interfaceOrientation.isLandscape
     }
 }
 

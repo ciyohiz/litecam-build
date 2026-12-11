@@ -2,27 +2,30 @@ import SwiftUI
 import AVFoundation
 import UIKit
 
-/// 实时页：进页面就自动连记录仪、自动播放；只有一个全屏按钮
+/// 实时页：进页面就自动连记录仪、连上了才自动播放；只有一个全屏按钮
 struct LiveView: View {
     @EnvironmentObject var device: DeviceModel
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var rtsp = RTSPClient()
     @State private var fullscreen = false
+    @State private var rotated = false      // 系统不给转屏时，直接把画面转 90°
+    @State private var isActive = true
 
     var body: some View {
         Group {
             if fullscreen {
-                video
-                    .ignoresSafeArea()
-                    .onTapGesture { exitFullscreen() }
+                fullscreenBody
             } else {
                 normal
             }
         }
-        .onAppear { autostart() }
-        .onDisappear { rtsp.stop() }
+        .task { await keepAliveLoop() }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { autostart() }
+            isActive = (phase == .active)
+        }
+        .onDisappear {
+            rtsp.stop()
+            if fullscreen { exitFullscreen() }
         }
     }
 
@@ -62,6 +65,28 @@ struct LiveView: View {
         .padding(.top, 8)
     }
 
+    // MARK: - 全屏
+
+    private var fullscreenBody: some View {
+        GeometryReader { geo in
+            Group {
+                if rotated {
+                    video
+                        .frame(width: geo.size.height, height: geo.size.width)
+                        .rotationEffect(.degrees(90))
+                        .frame(width: geo.size.width, height: geo.size.height)
+                } else {
+                    video
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .background(Color.black)
+            .contentShape(Rectangle())
+            .onTapGesture { exitFullscreen() }
+        }
+        .ignoresSafeArea()
+    }
+
     // MARK: - 画面
 
     private var video: some View {
@@ -85,33 +110,46 @@ struct LiveView: View {
         if rtsp.fps > 0 {
             return "\(device.host) · \(rtsp.videoInfo) · \(rtsp.fps)fps"
         }
-        if !device.connected && rtsp.status.contains("失败") {
+        if !device.connected {
             return "未连接记录仪，请先连上 70mai_xxx 热点"
         }
         return rtsp.status
     }
 
-    // MARK: - 自动播放
+    // MARK: - 自动连接 / 自动播放
 
-    private func autostart() {
-        guard scenePhase == .active else { return }
-        guard !rtsp.running, !fullscreen else { return }
-        device.append("自动连接 \(device.host)")
-        Task {
-            await device.connect()
-            guard !rtsp.running else { return }
-            rtsp.start(host: device.host)
+    /// 每 3 秒巡一次：没连上就重试连接，连上但没在播就起播
+    private func keepAliveLoop() async {
+        while !Task.isCancelled {
+            if isActive && !rtsp.running {
+                if !device.connected {
+                    await device.connect()
+                }
+                if device.connected && !rtsp.running {
+                    device.append("自动起播 \(device.host)")
+                    rtsp.start(host: device.host)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
         }
     }
 
     private func enterFullscreen() {
+        rotated = false
         fullscreen = true
-        Orientation.toLandscape()
+        Orientation.request(.landscapeRight)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            if fullscreen && !Orientation.isLandscapeNow {
+                // 系统没给转（被方向锁或 VC 拒绝），直接把画面转 90°
+                rotated = true
+            }
+        }
     }
 
     private func exitFullscreen() {
         fullscreen = false
-        Orientation.toPortrait()
+        rotated = false
+        Orientation.request(.portrait)
     }
 }
 
