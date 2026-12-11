@@ -137,7 +137,7 @@ struct VideoArea: View {
     }
 }
 
-// MARK: - 时间轴
+// MARK: - 时间轴（空白压缩 + 可缩放）
 
 struct VideoTimelineView: View {
     @EnvironmentObject var device: DeviceModel
@@ -151,7 +151,20 @@ struct VideoTimelineView: View {
     @State private var showExport = false
     @State private var observer: Any?
 
-    private let hourWidth: CGFloat = 300
+    @State private var pxPerSec: CGFloat = 0.35
+    @State private var zoomBase: CGFloat = 0.35
+    @State private var dragBase: CGFloat?
+
+    private let gap: CGFloat = 8
+    private let minZoom: CGFloat = 0.04
+    private let maxZoom: CGFloat = 12
+
+    private struct Seg: Identifiable {
+        let id: String
+        let file: RecFile
+        let x: CGFloat
+        let w: CGFloat
+    }
 
     private var days: [String] {
         var seen = Set<String>()
@@ -169,6 +182,32 @@ struct VideoTimelineView: View {
         model.videos.filter { $0.dayKey == dayKey }.sorted { $0.secondsOfDay < $1.secondsOfDay }
     }
 
+    /// 每段按时长画，段间只留固定 8pt 空白：没有录像的时段被压掉
+    private var segs: [Seg] {
+        var out: [Seg] = []
+        var x: CGFloat = 12
+        for f in dayFiles {
+            let w = max(3, CGFloat(f.durationSec) * pxPerSec)
+            out.append(Seg(id: f.name, file: f, x: x, w: w))
+            x += w + gap
+        }
+        return out
+    }
+
+    private var totalWidth: CGFloat {
+        max(360, (segs.last.map { $0.x + $0.w } ?? 0) + 20)
+    }
+
+    private var playheadX: CGFloat {
+        if let s = segs.first(where: { playhead >= $0.file.secondsOfDay && playhead < $0.file.endSecondsOfDay }) {
+            return s.x + CGFloat(playhead - s.file.secondsOfDay) * pxPerSec
+        }
+        if let s = segs.last(where: { $0.file.secondsOfDay <= playhead }) {
+            return s.x + s.w
+        }
+        return segs.first?.x ?? 12
+    }
+
     var body: some View {
         VStack(spacing: 8) {
             VideoPlayer(player: player)
@@ -178,13 +217,11 @@ struct VideoTimelineView: View {
                 .padding(.horizontal, 10)
 
             dayChips
-
             timeline
-                .frame(height: 118)
 
             HStack(spacing: 14) {
                 Button {
-                    if playing { player.pause() } else { play(at: playhead) }
+                    if playing { player.pause(); playing = false } else { play(at: playhead) }
                 } label: {
                     Image(systemName: playing ? "pause.fill" : "play.fill")
                         .font(.system(size: 16, weight: .semibold))
@@ -207,6 +244,10 @@ struct VideoTimelineView: View {
                 .buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, 14)
+
+            Text("双指缩放时间轴 · 拖播放头或点绿条定位 · 空白段已压缩")
+                .font(.caption2)
+                .foregroundColor(.secondary.opacity(0.7))
 
             Spacer(minLength: 0)
         }
@@ -246,73 +287,105 @@ struct VideoTimelineView: View {
     }
 
     private var timeline: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                ZStack(alignment: .topLeading) {
-                    // 刻度
-                    ForEach(0..<144, id: \.self) { i in   // 每 10 分钟
-                        let x = CGFloat(i) * hourWidth / 6
-                        Rectangle()
-                            .fill(Color.secondary.opacity(i % 6 == 0 ? 0.45 : 0.18))
-                            .frame(width: 1, height: i % 6 == 0 ? 12 : 6)
-                            .offset(x: x, y: 74)
-                        if i % 6 == 0 {
-                            Text(clockText(Double(i) * 600))
-                                .font(.system(size: 9))
-                                .foregroundColor(.secondary)
-                                .offset(x: x + 2, y: 90)
+        ScrollView(.horizontal, showsIndicators: false) {
+            ZStack(alignment: .topLeading) {
+                ForEach(segs) { s in
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color.green.opacity(0.85))
+                        .frame(width: s.w, height: 26)
+                        .offset(x: s.x, y: 44)
+                        .onTapGesture { play(at: s.file.secondsOfDay) }
+
+                    if s.w > 44 {
+                        Text(clockText(s.file.secondsOfDay))
+                            .font(.system(size: 9))
+                            .foregroundColor(.secondary)
+                            .offset(x: s.x, y: 24)
+                    }
+                }
+
+                // 播放头
+                VStack(spacing: 0) {
+                    Text(clockText(playhead))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.12))
+                        .cornerRadius(4)
+                    Rectangle()
+                        .fill(Color.primary)
+                        .frame(width: 2, height: 52)
+                }
+                .frame(width: 40)
+                .offset(x: playheadX - 20, y: 4)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            if dragBase == nil { dragBase = playheadX }
+                            playhead = timeAt(x: (dragBase ?? playheadX) + v.translation.width)
                         }
-                    }
-
-                    // 绿条
-                    ForEach(dayFiles) { f in
-                        let x = CGFloat(f.secondsOfDay) * hourWidth / 3600
-                        let w = max(2, CGFloat(f.durationSec) * hourWidth / 3600)
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(Color.green.opacity(0.85))
-                            .frame(width: w, height: 26)
-                            .offset(x: x, y: 44)
-                            .onTapGesture {
-                                play(at: f.secondsOfDay)
-                            }
-                    }
-
-                    // 播放头
-                    let px = CGFloat(playhead) * hourWidth / 3600
-                    VStack(spacing: 0) {
-                        Text(clockText(playhead))
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.12))
-                            .cornerRadius(4)
-                        Rectangle()
-                            .fill(Color.primary)
-                            .frame(width: 2, height: 48)
-                    }
-                    .offset(x: px - 16, y: 0)
-                    .frame(width: 32, alignment: .center)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { v in
-                                let t = Double((px + v.translation.width) / hourWidth * 3600)
-                                playhead = min(max(t, 0), 86399)
-                            }
-                            .onEnded { _ in
-                                play(at: playhead)
-                            }
-                    )
-                    .id("playhead")
-                }
-                .frame(width: 24 * hourWidth, height: 110, alignment: .topLeading)
+                        .onEnded { _ in
+                            dragBase = nil
+                            play(at: playhead)
+                        }
+                )
             }
-            .onAppear {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    proxy.scrollTo("playhead", anchor: .center)
-                }
-            }
+            .frame(width: totalWidth, height: 108, alignment: .topLeading)
         }
+        .frame(height: 112)
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onChanged { v in
+                    pxPerSec = min(maxZoom, max(minZoom, zoomBase * v))
+                }
+                .onEnded { _ in zoomBase = pxPerSec }
+        )
+        .overlay(alignment: .bottomTrailing) {
+            HStack(spacing: 4) {
+                Button {
+                    zoomBase = max(minZoom, pxPerSec / 1.6)
+                    pxPerSec = zoomBase
+                } label: {
+                    Image(systemName: "minus.magnifyingglass").font(.system(size: 13))
+                }
+                Button {
+                    zoomBase = min(maxZoom, pxPerSec * 1.6)
+                    pxPerSec = zoomBase
+                } label: {
+                    Image(systemName: "plus.magnifyingglass").font(.system(size: 13))
+                }
+            }
+            .buttonStyle(.bordered)
+            .padding(.trailing, 10)
+        }
+    }
+
+    // MARK: - 时间与位置映射
+
+    private func timeAt(x: CGFloat) -> Double {
+        for s in segs where x >= s.x && x <= s.x + s.w {
+            let t = s.file.secondsOfDay + Double((x - s.x) / pxPerSec)
+            return min(t, s.file.endSecondsOfDay)
+        }
+        if let s = segs.last(where: { $0.x + $0.w < x }) { return s.file.endSecondsOfDay }
+        if let s = segs.first(where: { $0.x > x }) { return s.file.secondsOfDay }
+        return playhead
+    }
+
+    private func clockText(_ sec: Double) -> String {
+        let s = Int(sec)
+        return String(format: "%02d:%02d:%02d", (s / 3600) % 24, (s % 3600) / 60, s % 60)
+    }
+
+    private func dayLabel(_ key: String) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        guard let d = f.date(from: key) else { return key }
+        if Calendar.current.isDateInToday(d) { return "今天" }
+        let out = DateFormatter()
+        out.dateFormat = "MM-dd"
+        return out.string(from: d)
     }
 
     // MARK: - 播放
@@ -360,24 +433,7 @@ struct VideoTimelineView: View {
             playing = false
             return
         }
-        let next = dayFiles[idx + 1]
-        play(at: next.secondsOfDay)
-    }
-
-    private func clockText(_ sec: Double) -> String {
-        let s = Int(sec)
-        return String(format: "%02d:%02d", (s / 3600) % 24, (s % 3600) / 60)
-    }
-
-    private func dayLabel(_ key: String) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        guard let d = f.date(from: key) else { return key }
-        let today = Calendar.current.startOfDay(for: Date())
-        if Calendar.current.isDate(d, inSameDayAs: today) { return "今天" }
-        let out = DateFormatter()
-        out.dateFormat = "MM-dd"
-        return out.string(from: d)
+        play(at: dayFiles[idx + 1].secondsOfDay)
     }
 }
 
